@@ -367,6 +367,14 @@ PrintObjectSupportMaterial::PrintObjectSupportMaterial(const PrintObject *object
     m_slicing_params        (slicing_params),
     m_support_params        (*object)
 {
+    // Separate interface / base XY gaps: a single base-filament transition layer under the interface-filament layers, so
+    // N interface layers = N - 1 interface-filament layers + 1 transition layer, and the gap taper reaches the base gap on
+    // the layer right below the interface filament. SupportParameters gives up to two under a soluble interface with
+    // zero Z gap (num_interface_layers / 2). Default (interface gap = base gap) keeps Orca's split; tree supports untouched.
+    if (std::abs(m_support_params.gap_xy - m_support_params.gap_xy_interface) > EPSILON) {
+        m_support_params.num_top_base_interface_layers    = std::min<size_t>(m_support_params.num_top_base_interface_layers, 1);
+        m_support_params.num_bottom_base_interface_layers = std::min<size_t>(m_support_params.num_bottom_base_interface_layers, 1);
+    }
 }
 
 // Using the std::deque as an allocator.
@@ -484,7 +492,7 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     SupportGeneratorLayersPtr intermediate_layers = this->raft_and_intermediate_support_layers(
         object, bottom_contacts, top_contacts, layer_storage);
 
-    this->trim_support_layers_by_object(object, top_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy);
+    this->trim_support_layers_by_object(object, top_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_interface);
     trim_support_layers_by_belt_floor(m_slicing_params, *m_print_config, object, top_contacts);
 
 #ifdef SLIC3R_DEBUG
@@ -521,6 +529,28 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     // and base interface layers (for soluble interface / non souble base only)
 	SupportGeneratorLayersPtr empty_layers;
     auto [interface_layers, base_interface_layers] = generate_interface_layers(*m_object_config, m_support_params, bottom_contacts, top_contacts, empty_layers, empty_layers, intermediate_layers, layer_storage);
+
+    // Separate base / interface XY gaps. So far the base and the interfaces carved out of it were trimmed to the smaller gap.
+    // Trim region polygons (not toolpaths), so fill and sheath are laid out inside the trimmed outline.
+    if (std::abs(m_support_params.gap_xy - m_support_params.gap_xy_interface) > EPSILON) {
+        if (m_support_params.gap_xy > m_support_params.gap_xy_interface) {
+            BOOST_LOG_TRIVIAL(info) << "Support generator - Trimming base by the base XY gap";
+            // Base and base interface (printed with the base filament) keep the base gap. Base fill lines end half a
+            // spacing inside the region but are a full width wide: trim by the difference as well, so the edge of the
+            // extrusion keeps the gap. Sharp tails keep the base gap too (stock trims 0.2 mm from them, any gap).
+            const coordf_t edge_extra = std::max(0., 0.5 * (m_support_params.support_material_flow.width() -
+                std::min(m_support_params.support_material_flow.spacing(), m_support_params.support_material_interface_flow.spacing())));
+            this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support,
+                m_support_params.gap_xy + edge_extra, m_support_params.base_min_width, true);
+            // The base interface is a dense rectilinear fill with no sheath: its line ends reach the region outline
+            // (FillRectilinear's infill overlap, measured up to 0.17 mm past the half-spacing inset), so trim by half a full width.
+            this->trim_support_layers_by_object(object, base_interface_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support,
+                m_support_params.gap_xy + 0.5 * m_support_params.support_material_flow.width(), m_support_params.base_min_width, true);
+        }
+        // Interface layers between a contact (interface gap) and the base (base gap) step evenly from one gap to the other.
+        BOOST_LOG_TRIVIAL(info) << "Support generator - Tapering the interface XY gap";
+        this->taper_interface_layers_xy_gap(object, top_contacts, bottom_contacts, intermediate_layers, base_interface_layers, interface_layers);
+    }
 
     BOOST_LOG_TRIVIAL(info) << "Support generator - Creating raft";
 
@@ -2412,7 +2442,7 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
         SlicesMarginCache   slices_margin;
 
         auto [contact_polygons, enforcer_polygons, no_interface_offset] =
-            detect_contacts(layer, layer_id, overhang_polygons, lower_layer_polygons, *m_print_config, *m_object_config, annotations, slices_margin, m_support_params.gap_xy
+            detect_contacts(layer, layer_id, overhang_polygons, lower_layer_polygons, *m_print_config, *m_object_config, annotations, slices_margin, m_support_params.gap_xy_interface
 #ifdef SLIC3R_DEBUG
                 , iRun
 #endif // SLIC3R_DEBUG
@@ -2922,7 +2952,7 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_and_
     } // over all layers downwards
 
     std::reverse(bottom_contacts.begin(), bottom_contacts.end());
-    trim_support_layers_by_object(object, bottom_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy);
+    trim_support_layers_by_object(object, bottom_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_interface);
     trim_support_layers_by_belt_floor(m_slicing_params, *m_print_config, object, bottom_contacts);
     return bottom_contacts;
 }
@@ -3296,7 +3326,9 @@ void PrintObjectSupportMaterial::generate_base_layers(
     ++ iRun;
 #endif /* SLIC3R_DEBUG */
 
-    this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy);
+    // Trim to the smaller of the base / interface gaps: the interfaces are carved out of these layers later.
+    // generate() trims the base further once the interfaces are known, if its gap is the larger one.
+    this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_min());
     trim_support_layers_by_belt_floor(m_slicing_params, *m_print_config, object, intermediate_layers);
 }
 
@@ -3329,9 +3361,12 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
     SupportGeneratorLayersPtr         &support_layers,
     const coordf_t       gap_extra_above,
     const coordf_t       gap_extra_below,
-    const coordf_t       gap_xy) const
+    const coordf_t       gap_xy,
+    const coordf_t       min_width_near_object,
+    const bool           gap_at_sharp_tails) const
 {
     const float gap_xy_scaled = float(scale_(gap_xy));
+    const float min_width_scaled = float(scale_(min_width_near_object));
 
     // Collect non-empty layers to be processed in parallel.
     // This is a good idea as pulling a thread from a thread pool for an empty task is expensive.
@@ -3348,81 +3383,255 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
     BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::trim_support_layers_by_object() in parallel - start";
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, nonempty_layers.size()),
-        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled](const tbb::blocked_range<size_t>& range) {
+        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled, min_width_scaled, gap_at_sharp_tails](const tbb::blocked_range<size_t>& range) {
             size_t idx_object_layer_overlapping = size_t(-1);
-
-            auto is_layers_overlap = [](const SupportGeneratorLayer& support_layer, const Layer& object_layer, coordf_t bridging_height = 0.f) -> bool {
-                if (std::abs(support_layer.print_z - object_layer.print_z) < EPSILON)
-                    return true;
-
-                coordf_t object_lh = bridging_height > EPSILON ? bridging_height : object_layer.height;
-                if (support_layer.print_z < object_layer.print_z && support_layer.print_z > object_layer.print_z - object_lh)
-                    return true;
-
-                if (support_layer.print_z > object_layer.print_z && support_layer.bottom_z < object_layer.print_z - EPSILON)
-                    return true;
-
-                return false;
-            };
             for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
                 SupportGeneratorLayer &support_layer = *nonempty_layers[idx_layer];
                 // BOOST_LOG_TRIVIAL(trace) << "Support generator - trim_support_layers_by_object - trimmming non-empty layer " << idx_layer << " of " << nonempty_layers.size();
                 assert(! support_layer.polygons.empty() && support_layer.print_z >= m_slicing_params.raft_contact_top_z + EPSILON);
-                // Find the overlapping object layers including the extra above / below gap.
-                coordf_t z_threshold = support_layer.bottom_print_z() - gap_extra_below + EPSILON;
-                idx_object_layer_overlapping = Layer::idx_higher_or_equal(
-                    object.layers().begin(), object.layers().end(), idx_object_layer_overlapping,
-                    [z_threshold](const Layer *layer){ return layer->print_z >= z_threshold; });
-                // Collect all the object layers intersecting with this layer.
-                Polygons polygons_trimming;
-                size_t i = idx_object_layer_overlapping;
-                for (; i < object.layers().size(); ++ i) {
-                    const Layer &object_layer = *object.layers()[i];
-                    if (object_layer.bottom_z() > support_layer.print_z + gap_extra_above - EPSILON)
-                        break;
-
-                    bool is_overlap = is_layers_overlap(support_layer, object_layer);
-                    for (const ExPolygon& expoly : object_layer.lslices) {
-                        // BBS
-                        bool is_sharptail = !intersection_ex({ expoly }, object_layer.sharp_tails).empty();
-                        coordf_t trimming_offset = is_sharptail ? scale_(sharp_tail_xy_gap) :
-                                                   is_overlap ? gap_xy_scaled :
-                                                   scale_(no_overlap_xy_gap);
-                        polygons_append(polygons_trimming, offset({ expoly }, trimming_offset, SUPPORT_SURFACES_OFFSET_PARAMETERS));
-                    }
-                }
-                if (!m_slicing_params.zero_gap_interface_top && m_object_config->thick_bridges) {
-                    // Collect all bottom surfaces, which will be extruded with a bridging flow.
-                    for (; i < object.layers().size(); ++ i) {
-                        const Layer &object_layer = *object.layers()[i];
-                        bool some_region_overlaps = false;
-                        for (LayerRegion *region : object_layer.regions()) {
-                            coordf_t bridging_height = region->region().bridging_height_avg(*m_print_config);
-                            if (object_layer.print_z - bridging_height > support_layer.print_z + gap_extra_above - EPSILON)
-                                break;
-                            some_region_overlaps = true;
-
-                            bool is_overlap = is_layers_overlap(support_layer, object_layer, bridging_height);
-                            coordf_t trimming_offset = is_overlap ? gap_xy_scaled : scale_(no_overlap_xy_gap);
-                            polygons_append(polygons_trimming, 
-                                offset(region->fill_surfaces.filter_by_type(stBottomBridge), trimming_offset, SUPPORT_SURFACES_OFFSET_PARAMETERS));
-                            if (region->region().config().detect_overhang_wall.value)
-                                // Add bridging perimeters.
-                                SupportMaterialInternal::collect_bridging_perimeter_areas(region->perimeters, gap_xy_scaled, polygons_trimming);
-                        }
-                        if (! some_region_overlaps)
-                            break;
-                    }
-                }
+                Polygons polygons_trimming = this->object_trimming_polygons(
+                    object, support_layer, gap_extra_above, gap_extra_below, gap_xy_scaled, idx_object_layer_overlapping, gap_at_sharp_tails);
 
                 // $layer->slices contains the full shape of layer, thus including
                 // perimeter's width. $support contains the full shape of support
                 // material, thus including the width of its foremost extrusion.
                 // We leave a gap equal to a full extrusion width.
                 support_layer.polygons = diff(support_layer.polygons, polygons_trimming);
+
+                if (min_width_scaled > 0.f && ! support_layer.polygons.empty() && ! polygons_trimming.empty()) {
+                    // Pieces narrower than min_width (thin slivers and necks the trim left between the object and the
+                    // support outline) would print as thin, fragile towers. Drop the ones next to the object;
+                    // thin support elsewhere is left as it was.
+                    Polygons thin = diff(support_layer.polygons, opening(support_layer.polygons, 0.5f * min_width_scaled));
+                    if (! thin.empty()) {
+                        const Polygons near_object = offset(polygons_trimming, min_width_scaled + float(SCALED_EPSILON));
+                        ExPolygons     drop;
+                        for (ExPolygon &piece : union_ex(thin))
+                            if (! intersection(near_object, piece).empty())
+                                drop.emplace_back(std::move(piece));
+                        if (! drop.empty())
+                            support_layer.polygons = diff(support_layer.polygons, drop);
+                    }
+                }
             }
         });
     BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::trim_support_layers_by_object() in parallel - end";
+}
+
+static bool support_layer_overlaps_object_layer(const SupportGeneratorLayer &support_layer, const Layer &object_layer, coordf_t bridging_height = 0.)
+{
+    if (std::abs(support_layer.print_z - object_layer.print_z) < EPSILON)
+        return true;
+
+    coordf_t object_lh = bridging_height > EPSILON ? bridging_height : object_layer.height;
+    if (support_layer.print_z < object_layer.print_z && support_layer.print_z > object_layer.print_z - object_lh)
+        return true;
+
+    if (support_layer.print_z > object_layer.print_z && support_layer.bottom_z < object_layer.print_z - EPSILON)
+        return true;
+
+    return false;
+}
+
+Polygons PrintObjectSupportMaterial::object_trimming_polygons(
+    const PrintObject            &object,
+    const SupportGeneratorLayer  &support_layer,
+    const coordf_t                gap_extra_above,
+    const coordf_t                gap_extra_below,
+    const float                   gap_xy_scaled,
+    size_t                       &idx_object_layer_overlapping,
+    const bool                    gap_at_sharp_tails) const
+{
+    // Find the overlapping object layers including the extra above / below gap.
+    coordf_t z_threshold = support_layer.bottom_print_z() - gap_extra_below + EPSILON;
+    idx_object_layer_overlapping = Layer::idx_higher_or_equal(
+        object.layers().begin(), object.layers().end(), idx_object_layer_overlapping,
+        [z_threshold](const Layer *layer){ return layer->print_z >= z_threshold; });
+    // Collect all the object layers intersecting with this layer.
+    Polygons polygons_trimming;
+    size_t i = idx_object_layer_overlapping;
+    for (; i < object.layers().size(); ++ i) {
+        const Layer &object_layer = *object.layers()[i];
+        if (object_layer.bottom_z() > support_layer.print_z + gap_extra_above - EPSILON)
+            break;
+
+        bool is_overlap = support_layer_overlaps_object_layer(support_layer, object_layer);
+        for (const ExPolygon& expoly : object_layer.lslices) {
+            // BBS
+            bool is_sharptail = !intersection_ex({ expoly }, object_layer.sharp_tails).empty();
+            coordf_t trimming_offset = is_sharptail && is_overlap && gap_at_sharp_tails ? std::max<coordf_t>(gap_xy_scaled, scale_(sharp_tail_xy_gap)) :
+                                       is_sharptail ? scale_(sharp_tail_xy_gap) :
+                                       is_overlap ? gap_xy_scaled :
+                                       scale_(no_overlap_xy_gap);
+            polygons_append(polygons_trimming, offset({ expoly }, trimming_offset, SUPPORT_SURFACES_OFFSET_PARAMETERS));
+        }
+    }
+    if (!m_slicing_params.zero_gap_interface_top && m_object_config->thick_bridges) {
+        // Collect all bottom surfaces, which will be extruded with a bridging flow.
+        for (; i < object.layers().size(); ++ i) {
+            const Layer &object_layer = *object.layers()[i];
+            bool some_region_overlaps = false;
+            for (LayerRegion *region : object_layer.regions()) {
+                coordf_t bridging_height = region->region().bridging_height_avg(*m_print_config);
+                if (object_layer.print_z - bridging_height > support_layer.print_z + gap_extra_above - EPSILON)
+                    break;
+                some_region_overlaps = true;
+
+                bool is_overlap = support_layer_overlaps_object_layer(support_layer, object_layer, bridging_height);
+                coordf_t trimming_offset = is_overlap ? gap_xy_scaled : scale_(no_overlap_xy_gap);
+                polygons_append(polygons_trimming,
+                    offset(region->fill_surfaces.filter_by_type(stBottomBridge), trimming_offset, SUPPORT_SURFACES_OFFSET_PARAMETERS));
+                if (region->region().config().detect_overhang_wall.value)
+                    // Add bridging perimeters.
+                    SupportMaterialInternal::collect_bridging_perimeter_areas(region->perimeters, gap_xy_scaled, polygons_trimming);
+            }
+            if (! some_region_overlaps)
+                break;
+        }
+    }
+    return polygons_trimming;
+}
+
+void PrintObjectSupportMaterial::taper_interface_layers_xy_gap(
+    const PrintObject                 &object,
+    const SupportGeneratorLayersPtr   &top_contacts,
+    const SupportGeneratorLayersPtr   &bottom_contacts,
+    const SupportGeneratorLayersPtr   &intermediate_layers,
+    const SupportGeneratorLayersPtr   &base_interface_layers,
+    SupportGeneratorLayersPtr         &interface_layers) const
+{
+    const coordf_t gap_interface = m_support_params.gap_xy_interface;
+    const coordf_t gap_base      = m_support_params.gap_xy;
+    // The interface layers were carved out of the base trimmed to the smaller of the two gaps.
+    const coordf_t gap_done      = m_support_params.gap_xy_min();
+    // Layers printed with the interface filament in one stack, contact included.
+    const size_t   n_top         = m_support_params.has_top_contacts    ? m_support_params.num_top_interface_layers_only()    : 0;
+    const size_t   n_bottom      = m_support_params.has_bottom_contacts ? m_support_params.num_bottom_interface_layers_only() : 0;
+    if (interface_layers.empty() || std::abs(gap_base - gap_interface) < EPSILON || (n_top < 2 && n_bottom < 2))
+        return;
+
+    // Interface layers are a dense rectilinear fill with no sheath: line ends reach the region outline (FillRectilinear's
+    // infill overlap), so trim by half a full width as well, so the edge of the extrusion, not its centre line, keeps the gap.
+    const Flow    &flow       = m_support_params.support_material_interface_flow;
+    const coordf_t edge_extra = 0.5 * flow.width();
+    // How far generate_interface_layers() may grow an interface region past the contact footprint it was projected from
+    // (closing by the minimum island radius, outward smoothing).
+    const double min_density = std::max(0.05, std::min(m_support_params.top_interface_density, m_support_params.bottom_interface_density));
+    const float  own_margin  = float(flow.scaled_spacing() * (2. * 1.5 + 1. / min_density)) + float(SCALED_EPSILON);
+    const bool   snug        = m_support_params.support_style == smsSnug;
+
+    std::vector<coordf_t> intermediate_z;
+    intermediate_z.reserve(intermediate_layers.size());
+    for (const SupportGeneratorLayer *layer : intermediate_layers)
+        intermediate_z.emplace_back(layer->print_z);
+    std::sort(intermediate_z.begin(), intermediate_z.end());
+    // Number of support layers with print_z in (z_low, z_high].
+    auto layers_in = [&intermediate_z](coordf_t z_low, coordf_t z_high) -> size_t {
+        auto lo = std::upper_bound(intermediate_z.begin(), intermediate_z.end(), z_low + EPSILON);
+        auto hi = std::upper_bound(intermediate_z.begin(), intermediate_z.end(), z_high + EPSILON);
+        return hi > lo ? size_t(hi - lo) : 0;
+    };
+
+    // Outline of each tapered layer before tapering (empty: layer not tapered).
+    std::vector<Polygons> untapered(interface_layers.size());
+
+    BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::taper_interface_layers_xy_gap() in parallel - start";
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, interface_layers.size()),
+        [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                SupportGeneratorLayer *layer = interface_layers[idx_layer];
+                if (layer == nullptr || layer->polygons.empty() || layer->print_z < m_slicing_params.raft_contact_top_z + EPSILON)
+                    continue;
+                // Footprints of the contacts this layer was projected from, keyed by k / n: k = layers from the contact
+                // (the contact itself is 0), n = interface filament layers of that stack.
+                std::map<double, Polygons> footprints;
+                if (n_top > 1)
+                    for (const SupportGeneratorLayer *contact : top_contacts)
+                        if (contact->bottom_z > layer->print_z - EPSILON) {
+                            size_t k = 1 + layers_in(layer->print_z, contact->bottom_z);
+                            if (k < n_top)
+                                polygons_append(footprints[double(k) / double(n_top)],
+                                    snug && contact->overhang_polygons ? *contact->overhang_polygons : contact->polygons);
+                        }
+                if (n_bottom > 1)
+                    for (const SupportGeneratorLayer *contact : bottom_contacts)
+                        if (contact->print_z < layer->bottom_z + EPSILON) {
+                            size_t k = 1 + layers_in(contact->print_z, layer->bottom_z);
+                            if (k < n_bottom)
+                                polygons_append(footprints[double(k) / double(n_bottom)], contact->polygons);
+                        }
+                if (footprints.empty())
+                    continue;
+                untapered[idx_layer] = layer->polygons;
+
+                size_t idx_object_layer = size_t(-1);
+                auto trim_to = [&](Polygons &&polygons, double t) -> Polygons {
+                    const coordf_t gap = gap_interface + (gap_base - gap_interface) * t;
+                    if (polygons.empty() || gap < gap_done + EPSILON)
+                        return std::move(polygons);
+                    return diff(polygons, this->object_trimming_polygons(object, *layer,
+                        m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, float(scale_(gap + edge_extra)), idx_object_layer));
+                };
+                // Each region takes the gap of the nearest contact it was projected from; what no footprint covers takes
+                // the gap of the farthest one.
+                Polygons remaining = std::move(layer->polygons);
+                Polygons result;
+                for (auto &[t, footprint] : footprints) {
+                    Polygons own = intersection(remaining, offset(footprint, own_margin));
+                    if (own.empty())
+                        continue;
+                    remaining = diff(remaining, own);
+                    polygons_append(result, trim_to(std::move(own), t));
+                }
+                if (! remaining.empty())
+                    polygons_append(result, trim_to(std::move(remaining), footprints.rbegin()->first));
+                layer->polygons = union_(result);
+            }
+        });
+    BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::taper_interface_layers_xy_gap() in parallel - end";
+
+    // Where a tapered layer has no printable support within reach below (e.g. a slot too narrow for the base at its gap),
+    // its tapered part would print in mid-air, away from the walls it could bridge between, or not at all. There the
+    // layer keeps its untapered outline (the interface gap, wall to wall, like stock Orca's interface), and so does every
+    // tapered layer above it in the stack. Bottom up, so each layer is checked against the final outline of the layer below.
+    // Support narrower than about two extrusion widths prints little or nothing (a sparse base region that narrow gets
+    // no fill line, e.g. the base left in a slot barely wider than twice the base gap): it is nothing to rest on.
+    const float rest_open  = float(std::max(m_support_params.support_material_flow.scaled_width(), flow.scaled_width()));
+    // Reach of support below: the taper overhangs the support under it by up to the difference of the gaps.
+    const float rest_reach = float(scale_(std::abs(gap_base - gap_interface))) + float(flow.scaled_width());
+    std::vector<Polygons> restored(interface_layers.size());
+    std::vector<size_t> order;
+    for (size_t i = 0; i < interface_layers.size(); ++ i)
+        if (! untapered[i].empty())
+            order.emplace_back(i);
+    std::sort(order.begin(), order.end(), [&interface_layers](size_t a, size_t b) { return interface_layers[a]->print_z < interface_layers[b]->print_z; });
+    for (size_t idx_layer : order) {
+        SupportGeneratorLayer *layer = interface_layers[idx_layer];
+        Polygons below;
+        const SupportGeneratorLayersPtr *all_layers[] = { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts, &bottom_contacts };
+        for (const SupportGeneratorLayersPtr *layers : all_layers)
+            for (const SupportGeneratorLayer *other : *layers)
+                if (other != nullptr && other != layer && std::abs(other->print_z - layer->bottom_z) < EPSILON)
+                    polygons_append(below, other->polygons);
+        Polygons restored_below;
+        for (size_t idx_other : order)
+            if (idx_other != idx_layer && std::abs(interface_layers[idx_other]->print_z - layer->bottom_z) < EPSILON)
+                polygons_append(restored_below, restored[idx_other]);
+        // The untapered outline may run across the object (slots model: one region over a roof's five walls): cut the
+        // object out at the interface gap.
+        size_t   idx_object_layer = size_t(-1);
+        Polygons outline = diff(untapered[idx_layer], this->object_trimming_polygons(object, *layer,
+            m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, float(scale_(gap_interface)), idx_object_layer));
+        Polygons restore = diff(outline, offset(opening(union_(below), rest_open), rest_reach));
+        if (! restored_below.empty())
+            polygons_append(restore, intersection(outline, offset(restored_below, float(flow.scaled_width()))));
+        // Slivers along the reach boundary are not worth restoring.
+        restore = opening(union_(restore), float(0.5 * flow.scaled_width()));
+        if (! restore.empty()) {
+            layer->polygons = union_(layer->polygons, restore);
+            restored[idx_layer] = std::move(restore);
+        }
+    }
 }
 
 /*

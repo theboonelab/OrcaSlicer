@@ -101,6 +101,10 @@ struct SupportParameters {
         }
         this->gap_xy = object_config.support_object_xy_distance.value;
         this->gap_xy_first_layer = object_config.support_object_first_layer_gap.value;
+        // Gap of the layers printed with the interface filament (contacts + interfaces). gap_xy stays the gap of the base,
+        // including the base interface ("support transition") layers printed with the base filament.
+        this->gap_xy_interface = object_config.support_interface_xy_distance.get_abs_value(this->gap_xy);
+        this->base_min_width = object_config.support_base_min_width.value;
         bridge_flow_ratio /= object.num_printing_regions();
 
         this->support_material_bottom_interface_flow = this->zero_gap_interface_bottom || !object_config.thick_bridges ?
@@ -264,6 +268,12 @@ struct SupportParameters {
 
     coordf_t	gap_xy;
     coordf_t	gap_xy_first_layer;
+    // XY gap of the interface layers (support_interface_xy_distance resolved against gap_xy).
+    coordf_t	gap_xy_interface;
+    // Base pieces narrower than this, left next to the object by a base gap larger than the interface gap, are dropped.
+    coordf_t	base_min_width;
+    // Smaller of the base and interface gaps: the gap all support is trimmed to before the interfaces are carved out of the base.
+    coordf_t	gap_xy_min() const { return std::min(gap_xy, gap_xy_interface); }
 
     float    				base_angle;
     float    				interface_angle;

@@ -80,7 +80,35 @@ private:
 	    SupportGeneratorLayersPtr         &support_layers,
 	    const coordf_t       gap_extra_above,
 	    const coordf_t       gap_extra_below,
-	    const coordf_t       gap_xy) const;
+	    const coordf_t       gap_xy,
+	    // > 0: after trimming, drop pieces narrower than this that lie within this distance of the trimmed band.
+	    const coordf_t       min_width_near_object = 0.,
+	    // true: sharp tails overlapping the layer in Z keep gap_xy too (stock: the fixed sharp_tail_xy_gap, 0.2 mm).
+	    const bool           gap_at_sharp_tails = false) const;
+
+	// Object outline (object layers overlapping the support layer in Z, plus the extra Z gaps) offset by gap_xy_scaled.
+	// idx_object_layer_overlapping: search start, size_t(-1) = binary search; left at the first overlapping object layer.
+	Polygons object_trimming_polygons(
+	    const PrintObject            &object,
+	    const SupportGeneratorLayer  &support_layer,
+	    const coordf_t                gap_extra_above,
+	    const coordf_t                gap_extra_below,
+	    const float                   gap_xy_scaled,
+	    size_t                       &idx_object_layer_overlapping,
+	    const bool                    gap_at_sharp_tails = false) const;
+
+	// Separate interface / base XY gaps: step the gap of the interface layers between a contact and the base.
+	// The layer k layers away from its contact (contact = 0) keeps
+	// gap_interface + (gap_base - gap_interface) * k / n, n = layers printed with the interface filament (contact included),
+	// so the interface narrows (or widens) evenly from the contact gap toward the base gap. Islands that would rest on
+	// nothing (no support directly below) keep the interface gap, to bridge wall to wall.
+	void taper_interface_layers_xy_gap(
+	    const PrintObject                 &object,
+	    const SupportGeneratorLayersPtr   &top_contacts,
+	    const SupportGeneratorLayersPtr   &bottom_contacts,
+	    const SupportGeneratorLayersPtr   &intermediate_layers,
+	    const SupportGeneratorLayersPtr   &base_interface_layers,
+	    SupportGeneratorLayersPtr         &interface_layers) const;
 
 /*
 	void generate_pillars_shape();

@@ -7373,6 +7373,37 @@ void PrintConfigDef::init_fff_params()
     //Support with too small spacing may touch the object and difficult to remove.
     def->set_default_value(new ConfigOptionFloat(0.2));
 
+    def = this->add("support_interface_xy_distance", coFloatOrPercent);
+    def->label = L("Interface/object XY distance");
+    def->category = L("Support");
+    def->tooltip = L("XY separation between an object and the support interface layer touching it (the contact layer), "
+                     "printed with the support interface filament. The support base (body), including the transition layer "
+                     "printed with the base filament below the interface, keeps the Support/object XY distance. The interface "
+                     "layers in between step evenly from this distance to the base distance: with 0, 1 mm and three interface "
+                     "filament layers they keep 0, 0.33 and 0.67 mm, the base 1 mm. When this differs from the Support/object "
+                     "XY distance, N top or bottom interface layers print as N - 1 interface filament layers plus one transition layer. "
+                     "Lower it (e.g. to 0) to let the interface reach the object's walls while the base stays away from them. "
+                     "Percentage is of the Support/object XY distance; 100% means the same gap for both. Normal supports only.");
+    def->sidetext = L("mm or %");
+    def->ratio_over = "support_object_xy_distance";
+    def->min = 0;
+    def->max = 1000;
+    def->max_literal = 10;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloatOrPercent(100, true));
+
+    def = this->add("support_base_min_width", coFloat);
+    def->label = L("Base minimum width near object");
+    def->category = L("Support");
+    def->tooltip = L("Used only when the Support/object XY distance is larger than the Interface/object XY distance. "
+                     "After the support base is cut back from the object, pieces of base narrower than this that are left next to the object "
+                     "are removed instead of being printed as thin, fragile towers. 0 keeps every piece. Normal supports only.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 10;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(1.));
+
     def = this->add("support_angle", coFloat);
     def->label = L("Pattern angle");
     def->category = L("Support");
@@ -7505,10 +7536,12 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.push_back("1");
     def->enum_values.push_back("2");
     def->enum_values.push_back("3");
+    def->enum_values.push_back("4");
     def->enum_labels.push_back("0");
     def->enum_labels.push_back("1");
     def->enum_labels.push_back("2");
     def->enum_labels.push_back("3");
+    def->enum_labels.push_back("4");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionInt(3));
 
