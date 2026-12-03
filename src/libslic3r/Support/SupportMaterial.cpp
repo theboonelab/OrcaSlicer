@@ -413,6 +413,64 @@ static void trim_support_layers_by_belt_floor(
     const SlicingParameters &slicing_params, const PrintConfig &print_config,
     const PrintObject &object, SupportGeneratorLayersPtr &support_layers);
 
+// A bottom contact is the interface pad laid on an object's top surface where the projected support column lands. The
+// projection is wider than the support finally printed above it (it is trimmed by the object only, not by the XY gap,
+// and its grid outline can step past a thin wall), and the base above may be trimmed further (base XY gap, minimum
+// width). With the interface XY gap smaller than the base gap, the pad keeps those parts: a one-layer ring of interface
+// filament on the top surface with nothing standing on it. Keep only the part of each pad within reach of support on
+// the layer directly above it; reach is measured around the object at the pad's layer, never across it.
+static void drop_bottom_contacts_without_support_above(
+    const PrintObject &object, const SupportParameters &support_params, SupportGeneratorLayersPtr &bottom_contacts,
+    std::initializer_list<const SupportGeneratorLayersPtr*> layers_above)
+{
+    // How far a pad legitimately reaches past the support above it: the pad was grown by a support width from where the
+    // column touches, sits at the interface gap while the layer above may keep up to the base gap, and dense line ends
+    // and the base sheath sit half a width inside their regions.
+    const coordf_t width = std::max(support_params.support_material_flow.width(), support_params.support_material_interface_flow.width());
+    const coordf_t reach = std::abs(support_params.gap_xy - support_params.gap_xy_interface) + 1.5 * width;
+    // Grow in steps thinner than a single wall, so the reach goes around walls, not through them.
+    const coordf_t step  = 0.1;
+    const int      steps = int(std::ceil(reach / step));
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, bottom_contacts.size()),
+        [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
+                SupportGeneratorLayer *contact = bottom_contacts[idx];
+                if (contact == nullptr || contact->polygons.empty())
+                    continue;
+                BoundingBox bbox = get_extents(contact->polygons);
+                bbox.offset(scale_(reach + width));
+                Polygons above;
+                for (const SupportGeneratorLayersPtr *layers : layers_above)
+                    for (const SupportGeneratorLayer *other : *layers)
+                        if (other != nullptr && ! other->polygons.empty() &&
+                            other->bottom_z < contact->print_z + EPSILON && other->print_z > contact->print_z + EPSILON)
+                            polygons_append(above, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, bbox));
+                Polygons obstacles;
+                if (const Layer *object_layer = object.get_layer_at_printz(contact->print_z, EPSILON); object_layer != nullptr) {
+                    obstacles = ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(object_layer->lslices), bbox);
+                    // Where the gap to an overhang is a single layer, the top contact was trimmed away by this pad
+                    // (trim_top_contacts_by_bottom_contacts) and the object itself rests on it: overhangs of the object
+                    // layer above count as support above. Slivers of sloped walls narrower than a width are no overhang.
+                    if (const Layer *upper = object_layer->upper_layer; upper != nullptr)
+                        polygons_append(above, opening(diff(
+                            ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(upper->lslices), bbox), obstacles),
+                            float(0.5 * scale_(width))));
+                }
+                if (above.empty()) {
+                    contact->polygons.clear();
+                    continue;
+                }
+                Polygons area = union_(above);
+                for (int i = 0; i < steps; ++ i) {
+                    area = expand(area, float(scale_(step)));
+                    if (! obstacles.empty())
+                        area = diff(area, obstacles);
+                }
+                contact->polygons = intersection(contact->polygons, area);
+            }
+        });
+}
+
 void PrintObjectSupportMaterial::generate(PrintObject &object)
 {
     BOOST_LOG_TRIVIAL(info) << "Support generator - Start";
@@ -543,6 +601,10 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
         BOOST_LOG_TRIVIAL(info) << "Support generator - Tapering the interface XY gap";
         this->taper_interface_layers_xy_gap(object, top_contacts, bottom_contacts, intermediate_layers, base_interface_layers, interface_layers);
     }
+
+    BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping bottom contacts with no support above";
+    drop_bottom_contacts_without_support_above(object, m_support_params, bottom_contacts,
+        { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts });
 
     BOOST_LOG_TRIVIAL(info) << "Support generator - Creating raft";
 
