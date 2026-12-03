@@ -7377,11 +7377,10 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Interface/object XY distance");
     def->category = L("Support");
     def->tooltip = L("XY separation between an object and the support interface layer touching it (the contact layer), "
-                     "printed with the support interface filament. The support base (body), including the transition layer "
-                     "printed with the base filament below the interface, keeps the Support/object XY distance. The interface "
-                     "layers in between step evenly from this distance to the base distance: with 0, 1 mm and three interface "
-                     "filament layers they keep 0, 0.33 and 0.67 mm, the base 1 mm. When this differs from the Support/object "
-                     "XY distance, N top or bottom interface layers print as N - 1 interface filament layers plus one transition layer. "
+                     "printed with the support interface filament. The support base (body) keeps the Support/object XY distance. "
+                     "The interface layers in between step evenly from this distance to the base distance: with 0, 1 mm and three "
+                     "interface layers they keep 0, 0.33 and 0.67 mm, the base 1 mm. Every top and bottom interface layer prints "
+                     "with the interface filament (no base-filament transition layer), and so does the whole raft. "
                      "Lower it (e.g. to 0) to let the interface reach the object's walls while the base stays away from them. "
                      "Percentage is of the Support/object XY distance; 100% means the same gap for both. Normal supports only.");
     def->sidetext = L("mm or %");

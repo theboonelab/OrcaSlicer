@@ -90,14 +90,16 @@ double Extruder::E_to_emit(bool high_precision, double extra)
    The restart_extra argument sets the extra length to be used for
    unretraction. If we're actually performing a retraction, any restart_extra
    value supplied will overwrite the previous one if any. */
-double Extruder::retract(double length, double restart_extra)
+double Extruder::retract(double length, double restart_extra, bool toolchange)
 {
     // BBS
     if (m_share_extruder) {
         if (m_config->use_relative_e_distances)
             m_share_E[extruder_id()] = 0.;
         double to_retract = std::max(0., length - m_share_retracted[extruder_id()]);
-        m_restart_extra = restart_extra;
+        if (toolchange || ! m_restart_extra_toolchange)
+            m_restart_extra = restart_extra;
+        m_restart_extra_toolchange |= toolchange;
         if (to_retract > 0.) {
             m_share_E[extruder_id()]             -= to_retract;
             m_absolute_E          -= to_retract;
@@ -109,7 +111,9 @@ double Extruder::retract(double length, double restart_extra)
         if (m_config->use_relative_e_distances)
             m_E = 0.;
         double to_retract = std::max(0., length - m_retracted);
-        m_restart_extra = restart_extra;
+        if (toolchange || ! m_restart_extra_toolchange)
+            m_restart_extra = restart_extra;
+        m_restart_extra_toolchange |= toolchange;
         if (to_retract > 0.) {
             m_E             -= to_retract;
             m_absolute_E    -= to_retract;
@@ -127,12 +131,14 @@ double Extruder::unretract()
         this->extrude(dE);
         m_share_retracted[extruder_id()]     = 0.;
         m_restart_extra = 0.;
+        m_restart_extra_toolchange = false;
         return dE;
     } else {
         double dE = m_retracted + m_restart_extra;
         this->extrude(dE);
         m_retracted     = 0.;
         m_restart_extra = 0.;
+        m_restart_extra_toolchange = false;
         return dE;
     }
 }
@@ -153,6 +159,7 @@ void Extruder::set_retracted(double retracted, double restart_extra)
         m_retracted     = 0;
         m_restart_extra = 0;
     }
+    m_restart_extra_toolchange = false;
 }
 
 // Used filament volume in mm^3.

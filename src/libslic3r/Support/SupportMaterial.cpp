@@ -367,14 +367,6 @@ PrintObjectSupportMaterial::PrintObjectSupportMaterial(const PrintObject *object
     m_slicing_params        (slicing_params),
     m_support_params        (*object)
 {
-    // Separate interface / base XY gaps: a single base-filament transition layer under the interface-filament layers, so
-    // N interface layers = N - 1 interface-filament layers + 1 transition layer, and the gap taper reaches the base gap on
-    // the layer right below the interface filament. SupportParameters gives up to two under a soluble interface with
-    // zero Z gap (num_interface_layers / 2). Default (interface gap = base gap) keeps Orca's split; tree supports untouched.
-    if (std::abs(m_support_params.gap_xy - m_support_params.gap_xy_interface) > EPSILON) {
-        m_support_params.num_top_base_interface_layers    = std::min<size_t>(m_support_params.num_top_base_interface_layers, 1);
-        m_support_params.num_bottom_base_interface_layers = std::min<size_t>(m_support_params.num_bottom_base_interface_layers, 1);
-    }
 }
 
 // Using the std::deque as an allocator.

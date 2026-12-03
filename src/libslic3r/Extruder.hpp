@@ -24,6 +24,7 @@ public:
             m_retracted     = 0;
         }
         m_restart_extra = 0;
+        m_restart_extra_toolchange = false;
         m_absolute_E    = 0;
         m_E_rounding_carry = 0;
     }
@@ -39,7 +40,8 @@ public:
 
     unsigned int extruder_id() const;
     double extrude(double dE);
-    double retract(double length, double restart_extra);
+    // toolchange: a retract for a tool change; its restart_extra stands until the restore (see m_restart_extra_toolchange).
+    double retract(double length, double restart_extra, bool toolchange = false);
     double unretract();
     double E() const { return m_share_extruder ? m_share_E[extruder_id()] : m_E; }
     // E() plus extra, as written to the G-code for the current move. high_precision is the precision of that move,
@@ -109,6 +111,10 @@ private:
     double       m_retracted;
     // When retracted, this value stores the extra amount of priming on deretraction.
     double       m_restart_extra;
+    // m_restart_extra came from a tool change retract ("Extra length on restart (Toolchange)"): a later plain retract
+    // before the restore keeps it. Orca retracts again, with the plain restart extra, right before the change_filament
+    // G-code; without this that call replaced the toolchange value on every swap.
+    bool         m_restart_extra_toolchange { false };
     // Rounding error of the relative E written so far, carried into the next move by E_to_emit().
     double       m_E_rounding_carry{ 0. };
     double       m_e_per_mm3;

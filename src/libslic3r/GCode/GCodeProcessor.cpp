@@ -2067,6 +2067,8 @@ void GCodeProcessor::run_second_pass_injection()
     std::string gcode_line;
     unsigned int line_id = 0;
     auto op_it = inserted_operation_lines.begin();
+    const bool two_hotends   = m_physical_extruder_map.size() == 2;
+    int        active_hotend = -1;
     std::vector<char> buffer(65536 * 10, 0);
     for (;;) {
         size_t cnt_read = ::fread(buffer.data(), 1, buffer.size(), in.f);
@@ -2088,6 +2090,18 @@ void GCodeProcessor::run_second_pass_injection()
                 gcode_line += *it++;
             if (eol) {
                 ++line_id;
+                // Hotend that is down: the last "T<filament> H<hotend>" line (two-hotend printers whose change_filament
+                // G-code names the hotend).
+                if (two_hotends) {
+                    const size_t t = gcode_line.find_first_not_of(" \t");
+                    if (t != std::string::npos && gcode_line[t] == 'T' && t + 1 < gcode_line.size() && isdigit((unsigned char) gcode_line[t + 1])) {
+                        size_t p = t + 1;
+                        while (p < gcode_line.size() && isdigit((unsigned char) gcode_line[p])) ++ p;
+                        const size_t h = gcode_line.find_first_not_of(" \t", p);
+                        if (h != p && h != std::string::npos && gcode_line[h] == 'H' && h + 1 < gcode_line.size() && isdigit((unsigned char) gcode_line[h + 1]))
+                            active_hotend = int(strtol(gcode_line.c_str() + h + 1, nullptr, 10));
+                    }
+                }
                 // Splice any injector lines registered at this output line id. They are appended to the
                 // end of the current line's text (which already carries its EOL), so they land AFTER
                 // this line. PlaceholderReplace / TimePredict / ExtruderChangePredict are handled in the
@@ -2097,6 +2111,16 @@ void GCodeProcessor::run_second_pass_injection()
                         switch (elem.second) {
                         case TimeProcessor::InsertLineType::PreCooling:
                         case TimeProcessor::InsertLineType::PreHeating:
+                            // A pre-cool / pre-heat is for the idle hotend. On the X2D (physical_extruder_map 1,0) Orca
+                            // writes them for the hotend that is printing: retarget such a line to the other hotend.
+                            if (two_hotends && active_hotend >= 0 && elem.first.size() > 7 && elem.first.compare(0, 6, "M104 T") == 0 &&
+                                elem.first[6] - '0' == active_hotend && ! isdigit((unsigned char) elem.first[7])) {
+                                std::string retargeted = elem.first;
+                                retargeted[6] = char('0' + (1 - active_hotend));
+                                gcode_line += retargeted;
+                            } else
+                                gcode_line += elem.first;
+                            break;
                         case TimeProcessor::InsertLineType::FilamentChangePredict:
                             gcode_line += elem.first;
                             break;

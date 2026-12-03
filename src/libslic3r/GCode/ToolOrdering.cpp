@@ -971,6 +971,10 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         }
         unsigned int extruder_support   = object.config().support_filament.value;
         unsigned int extruder_interface = object.config().support_interface_filament.value;
+        // The raft prints entirely with the interface filament, base layers included (see GCode::process_layer()).
+        if (extruder_interface > 0 && object.slicing_parameters().has_raft() &&
+            support_layer->print_z < object.slicing_parameters().raft_contact_top_z + EPSILON)
+            extruder_support = extruder_interface;
         if (has_support) {
             if (extruder_support > 0 || !has_interface || extruder_interface == 0 || layer_tools.has_object)
                 layer_tools.extruders.push_back(extruder_support);

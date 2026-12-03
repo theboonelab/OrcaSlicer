@@ -100,6 +100,7 @@
 #include <boost/beast/core/detail/base64.hpp>
 
 #include <boost/nowide/iostream.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/nowide/cstdlib.hpp>
 
@@ -2865,6 +2866,67 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
     processor.set_mass_locator(std::move(locate), std::move(object_masses));
 }
 
+namespace {
+// Nozzle swaps on a two-hotend printer whose change_filament G-code writes "M620 S<f>A B H<h>" (arm the swap) before
+// "T<f> H<h>" (select filament f on hotend h). The start G-code's first T leaves its hotend down. An armed swap to the
+// hotend already down hangs the printer in its swap stage; a bare T to the other hotend swaps nothing, so that filament
+// prints from the wrong nozzle. Returns one line per problem (G-code line numbers), empty when every swap is right.
+std::vector<std::string> check_nozzle_swaps(const std::string &path)
+{
+    std::vector<std::string> problems;
+    boost::nowide::ifstream in(path, std::ios::binary);
+    if (! in)
+        return problems;
+    // "<prefix><digits>": the digits after prefix at pos, or -1.
+    auto number_after = [](const std::string &line, size_t pos, const char *prefix) -> long {
+        const size_t len = strlen(prefix);
+        if (line.compare(pos, len, prefix) != 0 || pos + len >= line.size() || ! isdigit((unsigned char) line[pos + len]))
+            return -1;
+        return strtol(line.c_str() + pos + len, nullptr, 10);
+    };
+    int active = -1, armed = -1;
+    std::string line;
+    for (size_t n = 1; std::getline(in, line); ++ n) {
+        if (line.compare(0, 6, "M620 S") == 0) {
+            // M620 S<digits>A B H<digit>
+            size_t p = 6;
+            while (p < line.size() && isdigit((unsigned char) line[p])) ++ p;
+            if (p > 6 && line.compare(p, 5, "A B H") == 0 && p + 5 < line.size() && isdigit((unsigned char) line[p + 5]))
+                armed = int(strtol(line.c_str() + p + 5, nullptr, 10));
+            continue;
+        }
+        // [spaces]T<digits><spaces>H<digits><non-word>
+        size_t p = line.find_first_not_of(" \t");
+        if (p == std::string::npos || number_after(line, p, "T") < 0)
+            continue;
+        ++ p;
+        while (p < line.size() && isdigit((unsigned char) line[p])) ++ p;
+        const size_t q = line.find_first_not_of(" \t", p);
+        if (q == p || q == std::string::npos)
+            continue;
+        const long hotend = number_after(line, q, "H");
+        if (hotend < 0)
+            continue;
+        size_t e = q + 1;
+        while (e < line.size() && isdigit((unsigned char) line[e])) ++ e;
+        if (e < line.size() && (isalnum((unsigned char) line[e]) || line[e] == '_'))
+            continue;
+        if (active < 0)
+            active = int(hotend);
+        else if (armed >= 0) {
+            if (hotend == active)
+                problems.emplace_back("line " + std::to_string(n) + ": armed swap to hotend H" + std::to_string(hotend) +
+                                      ", which is already active - the printer hangs here");
+            active = int(hotend);
+        } else if (hotend != active)
+            problems.emplace_back("line " + std::to_string(n) + ": unarmed T to hotend H" + std::to_string(hotend) + " while H" +
+                                  std::to_string(active) + " is active - no swap happens");
+        armed = -1;
+    }
+    return problems;
+}
+} // namespace
+
 void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
 {
     PROFILE_CLEAR();
@@ -3090,6 +3152,16 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
             m_processor.result().gcode_check_result.error_code |= (1 << 11); // printed weight over limit
         }
     }
+    if (std::vector<std::string> problems = check_nozzle_swaps(path_tmp); ! problems.empty()) {
+        std::string msg = "This G-code would hang the printer or print from the wrong nozzle:\n";
+        for (size_t i = 0; i < std::min<size_t>(problems.size(), 10); ++ i)
+            msg += problems[i] + "\n";
+        if (problems.size() > 10)
+            msg += "...\n";
+        msg += "Check the printer's Change filament G-code and the filament presets, then re-slice.";
+        throw Slic3r::SlicingError(msg);
+    }
+
     if (result != nullptr) {
         *result = std::move(m_processor.extract_result());
         // set the filename to the correct value
@@ -4538,7 +4610,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     {
         // Set initial extruder only after custom start G-code.
         // Ugly hack: Do not set the initial extruder if the extruder is primed using the MMU priming towers at the edge of the print bed.
+        m_initial_toolchange = true;
         file.write(this->set_extruder(initial_extruder_id, 0.));
+        m_initial_toolchange = false;
 
         // IMEX parallel modes only: emit PA for all secondary active tools.
         // In primary mode, regular tool-change PA handles each tool as it becomes active.
@@ -4846,6 +4920,14 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         std::string gcode;
         m_writer.add_object_change_labels(gcode);
         file.write(gcode);
+    }
+
+    // Lift off the part before the end sequence. The last retract only books its Z hop (applied on the next travel, and
+    // none follows), so the nozzle sat on the top surface through the fan-off / M981 pause and melted a blob into it.
+    // 3 mm = the change_filament G-code's lift.
+    {
+        const double z = m_writer.get_position()(2);
+        file.write_format("G1 Z%.3f F1200 ; end lift\n", std::min(z + 3., std::max(z, print.config().printable_height.value)));
     }
 
     file.write(m_writer.set_fan(0));
@@ -7047,6 +7129,13 @@ LayerResult GCode::process_layer(
                 unsigned int    interface_extruder = object.config().support_interface_filament.value - 1;
                 // Shall the support interface be printed with the active extruder, preferably with non-soluble, to avoid tool changes?
                 bool            interface_dontcare = object.config().support_interface_filament.value == 0;
+                // The raft prints entirely with the interface filament (when one is set), base layers included, from the plate
+                // up: it separates from the part as one material. Matches ToolOrdering::collect_extruders().
+                if (! interface_dontcare && object.slicing_parameters().has_raft() &&
+                    support_layer.print_z < object.slicing_parameters().raft_contact_top_z + EPSILON) {
+                    support_extruder = interface_extruder;
+                    support_dontcare = false;
+                }
 
                 // BBS: apply wiping overridden extruders
                 WipingExtrusions& wiping_extrusions = const_cast<LayerTools&>(layer_tools).wiping_extrusions();
@@ -11091,6 +11180,12 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
 
     // prepend retraction on the current extruder
     std::string gcode = this->retract(true, false);
+    // The toolchange right after the start G-code retracts the writer's default filament 0, which never printed and whose
+    // nozzle the start G-code didn't lower: the move pulled the filament that is loaded (HIPS-first prints started the raft
+    // 3 mm short). Orca's booking of it stays (the change_filament G-code retracts filament 0 by the same length after its
+    // first prime, to match the restore Orca books); the move goes.
+    if (m_initial_toolchange)
+        gcode.clear();
 
     // Always reset the extrusion path, even if the tool change retract is set to zero.
     m_wipe.reset_path();
