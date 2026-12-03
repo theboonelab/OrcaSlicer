@@ -8347,7 +8347,9 @@ void PrintConfigDef::init_fff_params()
     // Orca: used by the generic (Type2) wipe tower; also the fallback for filament_prime_volume on Type1.
     def = this->add("prime_volume", coFloat);
     def->label = L("Prime volume");
-    def->tooltip = L("This is the volume of material to prime the extruder with on the tower.");
+    def->tooltip = L("This is the volume of material to prime the extruder with on the tower. "
+                     "On a Type 1 tower (Bambu Lab printers) it is the filament change prime of every filament, "
+                     "in place of each filament's own value; the hotend change prime stays per filament.");
     def->sidetext = L(u8"mm³");	// cubic millimeters, CIS languages need translation
     def->min = 1.0;
     def->mode = comSimple;
