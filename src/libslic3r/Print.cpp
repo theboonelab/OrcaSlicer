@@ -606,6 +606,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
                 || opt_key == "filament_is_support"
                 || opt_key == "filament_printable"
                 || opt_key == "filament_change_length"
+                || opt_key == "prime_tower_ramming_length"
                 || opt_key == "independent_support_layer_height") {
             steps.emplace_back(psWipeTower);
             // Soluble support interface / non-soluble base interface produces non-soluble interface layers below soluble interface layers.
@@ -1588,6 +1589,40 @@ void Print::validate_compacted_wipe_tower_clearance() const
     }
 }
 
+// Patched: the tower's size and how to make it fit, after the bare "outside the printable area" error.
+// size_x / size_y: the tower's footprint (brim included); printable: the area every extruder reaches.
+static std::string wipe_tower_outside_message(const Print &print, double size_x, double size_y, const Polygons &printable)
+{
+    std::string msg = L("Prime tower is partially outside the printable area, and it cannot be printed.\n");
+    msg += (boost::format(L("The prime tower is %1$.1f x %2$.1f mm.")) % size_x % size_y).str() + "\n";
+
+    const PrintConfig &config = print.config();
+    double max_height = 0., layer_height = std::numeric_limits<double>::max();
+    for (const PrintObject *object : print.objects()) {
+        max_height   = std::max(max_height, unscale_(double(object->size().z())));
+        layer_height = std::min(layer_height, object->config().layer_height.value);
+    }
+    const BoundingBox area = get_extents(printable);
+    // A rib tower is squared from its purge, and a turned one fits by more than its width.
+    if (!printable.empty() && max_height > EPSILON && print.wipe_tower_type() == WipeTowerType::Type1 &&
+        config.wipe_tower_wall_type.value != WipeTowerWallType::wtwRib && std::abs(config.wipe_tower_rotation_angle.value) < EPSILON) {
+        const double       area_x = unscale_(double(area.size().x())), area_y = unscale_(double(area.size().y()));
+        DynamicPrintConfig trial;
+        trial.apply(config, true);
+        for (double width = std::floor(config.prime_tower_width.value) + 1.; width <= area_x; width += 1.) {
+            trial.option<ConfigOptionFloat>("prime_tower_width", true)->value = width;
+            const WipeTowerFootprint fp = estimate_wipe_tower_footprint(trial, WipeTowerType::Type1, print.extruders(true), layer_height, max_height);
+            // 1 mm each side for the plate margin the placement keeps.
+            if (width + 2. * (fp.brim_width + 1.) <= area_x && fp.depth + 2. * (fp.brim_width + 1.) <= area_y) {
+                msg += (boost::format(L("A prime tower width of %1% mm or more fits on the plate.")) % width).str() + "\n";
+                return msg;
+            }
+        }
+    }
+    msg += L("Lower the prime volume or the ramming length (Others > Prime tower), or move the tower.") + std::string("\n");
+    return msg;
+}
+
 //BBS
 static StringObjectException layered_print_cleareance_valid(const Print &print, StringObjectException *warning)
 {
@@ -1742,7 +1777,8 @@ static StringObjectException layered_print_cleareance_valid(const Print &print, 
         // Moving the tower does not help when no area is reached by every extruder.
         if (printable_polys.empty())
             return {L("The extruder printable areas share no common area, so the prime tower cannot be printed.\n")};
-        return {L("Prime tower is partially outside the printable area, and it cannot be printed.\n")};
+        const BoundingBox tower_box = get_extents(tower_polys_checked);
+        return {wipe_tower_outside_message(print, unscale_(double(tower_box.size().x())), unscale_(double(tower_box.size().y())), printable_polys)};
     }
     if (warning && !diff(tower_polys_estimated, printable_polys).empty())
         warning->string += L("Prime tower is partially outside the printable area, and it cannot be printed.\n");
@@ -5724,7 +5760,7 @@ void Print::_make_wipe_tower()
             BOOST_LOG_TRIVIAL(error) << boost::format("wipe tower footprint [%1%,%2%]-[%3%,%4%] leaves printable [%5%,%6%]-[%7%,%8%]") %
                 unscaled(fp.min.x()) % unscaled(fp.min.y()) % unscaled(fp.max.x()) % unscaled(fp.max.y()) %
                 unscaled(pr.min.x()) % unscaled(pr.min.y()) % unscaled(pr.max.x()) % unscaled(pr.max.y());
-            throw Slic3r::SlicingError(L("Prime tower is partially outside the printable area, and it cannot be printed.\n"));
+            throw Slic3r::SlicingError(wipe_tower_outside_message(*this, unscaled(fp.size().x()), unscaled(fp.size().y()), printable_polys));
         }
         // The cutter/purge corner is a physical obstacle — the brim must stay out like the body.
         if (!intersection(get_bed_excluded_area(m_config), Polygons{footprint}).empty())

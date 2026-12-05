@@ -3402,6 +3402,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("prime_tower_width", "multimaterial_settings_prime_tower#width");
         optgroup->append_single_option_line("belt_purge_tower_width", "multimaterial_settings_prime_tower#belt-purge-tower-width");
         optgroup->append_single_option_line("prime_volume", "multimaterial_settings_prime_tower#prime-volume");
+        optgroup->append_single_option_line("prime_tower_ramming_length", "multimaterial_settings_prime_tower#prime-volume");
         optgroup->append_single_option_line("prime_tower_brim_width", "multimaterial_settings_prime_tower#brim-width");
         optgroup->append_single_option_line("prime_tower_infill_gap", "multimaterial_settings_prime_tower#infill-gap");
         optgroup->append_single_option_line("wipe_tower_rotation_angle", "multimaterial_settings_prime_tower#wipe-tower-rotation-angle");
@@ -5296,6 +5297,11 @@ void TabFilament::toggle_options()
         toggle_line("adaptive_pressure_advance_overhangs", has_adaptive_pa && pa, 0, adaptive_pressure_advance_reason);
         toggle_line("adaptive_pressure_advance_model", has_adaptive_pa && pa, 0, adaptive_pressure_advance_reason);
         toggle_line("adaptive_pressure_advance_bridges", has_adaptive_pa && pa, 0, adaptive_pressure_advance_reason);
+
+        // Patched: the process ramming length, when set, replaces this one on the prime tower.
+        const auto *ramming_override = m_preset_bundle->prints.get_edited_preset().config.option<ConfigOptionFloat>("prime_tower_ramming_length");
+        toggle_option("filament_change_length", ramming_override == nullptr || ramming_override->value < 0., -1,
+                      _L("The process Ramming length (Others > Prime tower) is set and used for every filament instead. Set it to -1 to use this value."));
 
         bool is_pellet_printer = printer_cfg.opt_bool("pellet_modded_printer");
         toggle_line("pellet_flow_coefficient", is_pellet_printer, -1, _L("Enable the pellet printer option in the printer profile to use this setting."));

@@ -8355,6 +8355,18 @@ void PrintConfigDef::init_fff_params()
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionFloat(45.));
 
+    // Patched: one ramming length for every filament on the Type 1 tower.
+    def = this->add("prime_tower_ramming_length", coFloat);
+    def->label = L("Ramming length");
+    def->tooltip = L("Length of filament the outgoing filament extrudes into the prime tower before a change to another "
+                     "extruder, the same for every filament, in place of each filament's \"Filament ramming length\". "
+                     "-1 uses each filament's own value. Ramming lines that bridge a sparse tower layer below are printed "
+                     "0.2 mm thick, so at thinner layers more than this length is extruded.");
+    def->sidetext = L("mm");	// millimeters, CIS languages need translation
+    def->min = -1.0;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloat(-1.));
+
     // Dual-extruder purge control: Default reproduces current behaviour
     // (per-extruder flush_multiplier + filament_prime_volume); Saving reduces the prime volume,
     // Fast selects flush_multiplier_fast + filament_flush_temp_fast. Default pvmDefault = inert.

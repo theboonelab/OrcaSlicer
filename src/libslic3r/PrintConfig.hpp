@@ -2132,6 +2132,8 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
 
     // BBS: wipe tower is only used for priming
     ((ConfigOptionFloat,              prime_volume))
+    // Patched: ramming length for every filament on the prime tower (-1 = each filament's own).
+    ((ConfigOptionFloat,              prime_tower_ramming_length))
     // Nozzle-change (nc) prime volume + pre-heat delta
     ((ConfigOptionFloats,             filament_prime_volume))
     ((ConfigOptionFloats,             filament_prime_volume_nc))

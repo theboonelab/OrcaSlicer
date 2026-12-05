@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <utility>
@@ -133,6 +134,12 @@ WipeTowerFootprint estimate_wipe_tower_footprint(const ConfigBase &config, WipeT
     const bool   type1            = tower_type == WipeTowerType::Type1;
     const double width            = opt_float("prime_tower_width");
     const double prime_volume     = opt_float("prime_volume");
+    // Patched: the process ramming length, when set (>= 0), stands for every filament's own.
+    const ConfigOption *ramming_opt      = option_of(config, "prime_tower_ramming_length");
+    const double        ramming_override = ramming_opt != nullptr ? ramming_opt->getFloat() : -1.;
+    auto change_length = [&float_at, ramming_override](unsigned int id) {
+        return ramming_override >= 0. ? ramming_override : float_at("filament_change_length", id, 0.);
+    };
     // Type1 spaces its purge lines by prime_tower_infill_gap, Type2 by wipe_tower_extra_spacing.
     // Type2's extra flow cancels out of the depth: the line length is divided by it and the row
     // pitch multiplied by it (WipeTower2::get_wipe_depth).
@@ -164,7 +171,7 @@ WipeTowerFootprint estimate_wipe_tower_footprint(const ConfigBase &config, WipeT
     double volume = prime_volume * double(purge_count);
     if (dual_nozzle) {
         // Dual-nozzle printers also purge the filament change length on the tower.
-        const double length   = max_of("filament_change_length", 0.);
+        const double length   = ramming_override >= 0. ? ramming_override : max_of("filament_change_length", 0.);
         const double diameter = max_of("filament_diameter", 1.75);
         volume += length * PI * diameter * diameter / 4. * double(filaments_cnt / 2);
     }
@@ -180,8 +187,14 @@ WipeTowerFootprint estimate_wipe_tower_footprint(const ConfigBase &config, WipeT
     std::vector<WipeTower::PurgeEstimate> purges;
     if (type1 && filaments_cnt > 1) {
         const bool    saving_mode = opt_enum("prime_volume_mode", int(PrimeVolumeMode::pvmDefault)) == int(PrimeVolumeMode::pvmSaving);
+        // Patched: auto filament mapping picks the nozzles while slicing; until then filament_map
+        // holds a stale map (all filaments on nozzle 1 in a fresh project), which left the ramming
+        // out and showed a far smaller tower than the slice builds. Assume the filaments are spread
+        // over both nozzles: the larger tower.
+        const bool    auto_map = is_auto_filament_map_mode(FilamentMapMode(opt_enum("filament_map_mode", int(fmmManual))));
         std::set<int> nozzles;
         size_t        longest_ramming = 0;
+        std::map<int, size_t> longest_in_category; // adhesiveness category -> index in purges
         for (size_t i = 0; i < filaments_cnt; ++i) {
             const unsigned int         id = filament_ids[i];
             WipeTower::PurgeEstimate purge;
@@ -191,13 +204,26 @@ WipeTowerFootprint estimate_wipe_tower_footprint(const ConfigBase &config, WipeT
             purge.filament_diameter = float(float_at("filament_diameter", id, 1.75));
             purges.push_back(purge);
             if (dual_nozzle) {
-                nozzles.insert(int_at("filament_map", id, 1));
-                if (float_at("filament_change_length", id, 0.) > float_at("filament_change_length", filament_ids[longest_ramming], 0.))
+                nozzles.insert(auto_map ? int(i % 2) + 1 : int_at("filament_map", id, 1));
+                if (change_length(id) > change_length(filament_ids[longest_ramming]))
                     longest_ramming = i;
+                auto [it, added] = longest_in_category.emplace(purge.category, i);
+                if (!added && change_length(id) > change_length(filament_ids[it->second]))
+                    it->second = i;
             }
         }
-        if (nozzles.size() > 1)
-            purges[longest_ramming].filament_change_length = float(float_at("filament_change_length", filament_ids[longest_ramming], 0.) * double(nozzles.size() - 1));
+        if (nozzles.size() > 1) {
+            const double crossings = double(nozzles.size() - 1);
+            // The leaving filament is rammed into its own category's block and the arriving one
+            // primed into its own (generate_wipe_tower_blocks). One category: a layer's crossings
+            // share its block. Several: each block holds a ramming in its worst layer, so the
+            // blocks stack one ramming each (ASA + HIPS: twice the single ramming).
+            if (longest_in_category.size() > 1)
+                for (const auto &[category, i] : longest_in_category)
+                    purges[i].filament_change_length = float(change_length(filament_ids[i]) * crossings);
+            else
+                purges[longest_ramming].filament_change_length = float(change_length(filament_ids[longest_ramming]) * crossings);
+        }
     }
 
     const double min_depth      = WipeTower::get_limit_depth_by_height(float(max_object_height));

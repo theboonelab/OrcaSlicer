@@ -2020,6 +2020,9 @@ WipeTower::WipeTower(const PrintConfig& config, int plate_idx, Vec3d plate_origi
 {
     m_contact_speed                  = 20 * 60.f;
     m_filaments_change_length.first = config.filament_change_length.values;
+    // Patched: the process ramming length, when set, stands for every filament's own.
+    if (config.prime_tower_ramming_length.value >= 0.)
+        std::fill(m_filaments_change_length.first.begin(), m_filaments_change_length.first.end(), config.prime_tower_ramming_length.value);
     m_filaments_change_length.second = config.filament_change_length_nc.values;
     m_hotend_heating_rate            = config.hotend_heating_rate.values;
     m_hotend_cooling_rate            = config.hotend_cooling_rate.values;
