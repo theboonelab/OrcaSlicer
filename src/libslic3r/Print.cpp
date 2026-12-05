@@ -370,6 +370,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "use_firmware_retraction",
         "slow_down_layer_time",
         "standby_temperature_delta",
+        "filament_raft_contact_temp_offset",
         "preheat_time",
         "preheat_steps",
         "machine_start_gcode",

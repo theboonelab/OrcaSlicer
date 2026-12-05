@@ -3471,6 +3471,18 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionInts { -1 });
 
+    def = this->add("filament_raft_contact_temp_offset", coInts);
+    def->label = L("Extra temperature on raft");
+    def->tooltip = L("Added to this filament's nozzle temperature for the object layer printed directly on the raft: "
+                     "the toolchange into this filament on that layer waits for the raised temperature (or it is set when "
+                     "the layer starts, if this filament is already printing), and the next layer sets it back. "
+                     "0 = off. A prime tower interface temperature, when enabled, takes precedence at that toolchange.");
+    def->sidetext = L(u8"℃" /* °C */);	// degrees Celsius, CIS languages need translation
+    def->min = 0;
+    def->max = 60;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInts { 0 });
+
     def = this->add("filament_cooling_final_speed", coFloats);
     def->label = L("Speed of the last cooling move");
     def->tooltip = L("Cooling moves are gradually accelerating towards this speed.");

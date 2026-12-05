@@ -1904,6 +1904,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloats,              filament_tower_ironing_area))
     ((ConfigOptionFloats,              filament_tower_interface_purge_volume))
     ((ConfigOptionInts,                filament_tower_interface_print_temp))
+    ((ConfigOptionInts,                filament_raft_contact_temp_offset))
     ((ConfigOptionFloats,              filament_cooling_final_speed))
     ((ConfigOptionStrings,             filament_ramming_parameters))
     ((ConfigOptionBools,               filament_multitool_ramming))

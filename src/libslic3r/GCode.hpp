@@ -907,6 +907,12 @@ protected:
     bool                                m_brim_done;
     // Flag indicating whether the nozzle temperature changes from 1st to 2nd layer were performed.
     bool                                m_second_layer_things_done;
+    // Patched (filament_raft_contact_temp_offset): the layer being exported holds an object's first layer on a raft,
+    // and the filaments whose nozzle temperature was raised for it (the next layer sets the active one back).
+    bool                                m_raft_contact_layer { false };
+    std::set<unsigned int>              m_raft_contact_boosted;
+    // Offset for this filament on the current layer; 0 off a raft contact layer or when the filament has none.
+    int                                 raft_contact_temp_offset(int filament_id) const;
     // Index of a last object copy extruded.
     std::pair<const PrintObject*, Point> m_last_obj_copy;
 

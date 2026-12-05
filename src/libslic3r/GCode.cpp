@@ -1333,6 +1333,14 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                 float new_retract_length_toolchange = full_config.retract_length_toolchange.get_at(new_fi);
                 int old_filament_temp = (old_filament_id != -1) ? (gcodegen.on_first_layer()? full_config.nozzle_temperature_initial_layer.get_at(old_fi) : full_config.nozzle_temperature.get_at(old_fi)) : 210;
                 int new_filament_temp = gcodegen.on_first_layer() ? full_config.nozzle_temperature_initial_layer.get_at(new_fi) : full_config.nozzle_temperature.get_at(new_fi);
+                // Patched (filament_raft_contact_temp_offset): raise the incoming filament on an object's first layer on
+                // a raft; an outgoing filament raised earlier on this layer reports its raised temperature.
+                if (old_filament_id != -1 && gcodegen.m_raft_contact_boosted.count((unsigned int) old_filament_id))
+                    old_filament_temp += gcodegen.raft_contact_temp_offset(old_filament_id);
+                if (int boost = gcodegen.raft_contact_temp_offset(new_filament_id); boost != 0 && new_filament_temp > 0) {
+                    new_filament_temp += boost;
+                    gcodegen.m_raft_contact_boosted.insert((unsigned int) new_filament_id);
+                }
                 Vec3d nozzle_pos = gcode_writer.get_position();
 
                 float purge_volume = tcr.purge_volume < EPSILON ? 0 : std::max(tcr.purge_volume, g_min_purge_volume);
@@ -7205,6 +7213,49 @@ LayerResult GCode::process_layer(
         m_second_layer_things_done = true;
     }
 
+    // Patched (filament_raft_contact_temp_offset): this layer holds an object's first layer on a raft → filaments with an
+    // offset print hotter on it. Toolchanges into them raise it (set_extruder / WipeTowerIntegration::append_tcr); the
+    // filament already active is raised here. The next layer sets the active filament back; a raised filament that is
+    // parked gets its normal temperature from its next toolchange.
+    {
+        bool raft_contact = false;
+        for (const LayerToPrint &l : layers)
+            if (l.object_layer != nullptr && l.object_layer->lower_layer == nullptr &&
+                l.object_layer->object()->slicing_parameters().has_raft()) {
+                raft_contact = true;
+                break;
+            }
+        const Extruder *active = m_writer.filament();
+        auto base_temp = [&](unsigned int filament_id) {
+            const size_t fi = get_filament_config_index((int) filament_id);
+            return first_layer ? m_config.nozzle_temperature_initial_layer.get_at(fi) : m_config.nozzle_temperature.get_at(fi);
+        };
+        // M104 names a physical heater. The writer maps filament ids to heaters only on IMEX printers, so on a
+        // multi-nozzle printer with an authored physical_extruder_map (X2D: 1,0) route filament → its extruder
+        // (filament_map) → heater, as curr_physical_extruder_id does; otherwise keep the writer's stock mapping.
+        auto set_temp = [&](const Extruder &ex, int temp) {
+            const auto &pem = m_config.physical_extruder_map.values;
+            const unsigned int ext = ex.extruder_id();
+            if (m_writer.multiple_extruders && !m_config.single_extruder_multi_material.value && !m_config.is_imex.value &&
+                m_config.nozzle_diameter.size() > 1 && pem.size() == m_config.nozzle_diameter.size() && ext < pem.size())
+                return GCodeWriter::set_temperature((unsigned int) temp, m_config.gcode_flavor.value, false, pem[ext], "");
+            return m_writer.set_temperature((unsigned int) temp, false, ex.id());
+        };
+        if (!raft_contact && !m_raft_contact_boosted.empty()) {
+            if (active != nullptr && m_raft_contact_boosted.count(active->id()))
+                if (int temp = base_temp(active->id()); temp > 0)
+                    gcode += set_temp(*active, temp);
+            m_raft_contact_boosted.clear();
+        }
+        m_raft_contact_layer = raft_contact;
+        if (raft_contact && active != nullptr && !m_raft_contact_boosted.count(active->id()))
+            if (int boost = raft_contact_temp_offset((int) active->id()); boost != 0)
+                if (int temp = base_temp(active->id()); temp > 0) {
+                    gcode += set_temp(*active, temp + boost);
+                    m_raft_contact_boosted.insert(active->id());
+                }
+    }
+
     if (single_object_instance_idx == size_t(-1)) {
         // Normal (non-sequential) print.
         gcode += ProcessLayer::emit_custom_gcode_per_print_z(*this, layer_tools.custom_gcode, m_writer.filament()->id(), first_extruder_id, print.config());
@@ -11260,6 +11311,14 @@ void GCode::update_placeholder_parser_with_variant_params()
     }
 }
 
+// Patched (filament_raft_contact_temp_offset): per filament id, one value per filament (no variant columns).
+int GCode::raft_contact_temp_offset(int filament_id) const
+{
+    if (!m_raft_contact_layer || filament_id < 0)
+        return 0;
+    return m_config.filament_raft_contact_temp_offset.get_at(size_t(filament_id));
+}
+
 std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bool by_object, int toolchange_temp_override, bool defer_temp_wait)
 {
     int new_extruder_id = get_extruder_id(new_filament_id);
@@ -11415,6 +11474,14 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     // BBS: if print_z == 0 use first layer temperature
     if (abs(print_z) < EPSILON)
         new_filament_temp = m_config.nozzle_temperature_initial_layer.get_at(new_fi);
+    // Patched (filament_raft_contact_temp_offset): on an object's first layer on a raft, raise the incoming filament
+    // through the override path, so the change G-code, the deferred pre-heat and the temperature placeholders all see it.
+    if (toolchange_temp_override <= 0 && new_filament_temp > 0) {
+        if (int boost = raft_contact_temp_offset((int) new_filament_id); boost != 0) {
+            toolchange_temp_override = new_filament_temp + boost;
+            m_raft_contact_boosted.insert(new_filament_id);
+        }
+    }
     if (toolchange_temp_override > 0)
         new_filament_temp = toolchange_temp_override;
 
@@ -11461,6 +11528,9 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
         old_retract_length = m_config.retraction_length.get_at(old_fi);
         old_retract_length_toolchange = m_config.retract_length_toolchange.get_at(old_fi);
         old_filament_temp = this->on_first_layer()? m_config.nozzle_temperature_initial_layer.get_at(old_fi) : m_config.nozzle_temperature.get_at(old_fi);
+        // Patched (filament_raft_contact_temp_offset): an outgoing filament raised on this layer reports its raised temperature.
+        if (m_raft_contact_boosted.count((unsigned int) old_filament_id))
+            old_filament_temp += raft_contact_temp_offset(old_filament_id);
 
         //During the filament change, the extruder will extrude an extra length of grab_length for the corresponding detection, so the purge can reduce this length.
         float grab_purge_volume = m_config.grab_length.get_at(new_extruder_id) * 2.4;
