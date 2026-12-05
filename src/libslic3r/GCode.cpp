@@ -53,6 +53,8 @@
 #include "libslic3r/format.hpp"
 #include "Time.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
+#include "Fill/Fill.hpp"
+#include "Fill/FillBase.hpp"
 #include <Eigen/Geometry>
 #include <Shiny/ShinyMacros.h>
 #include <algorithm>
@@ -6685,6 +6687,135 @@ DynamicConfig GCode::timelapse_gcode_config(const Print &print, coordf_t print_z
     return config;
 }
 
+// Patched (support_contact_rectilinear): the part of an object layer that rests directly on the support interface or the
+// raft (a support layer printed at this layer's bottom_z, i.e. Top Z distance 0) prints as rectilinear zigzag bottom fill
+// only. Walls, gap fill and other fill over that area are cut out here at G-code export; the slicing results stay as they are.
+namespace support_contact {
+
+// Area of the object layer resting on the interface lines (on a raft layer: any line) of the support layer directly below,
+// minus the part over the object layer below.
+static ExPolygons layer_area(const Layer &layer)
+{
+    const PrintObject &object = *layer.object();
+    if (! object.config().support_contact_rectilinear.value)
+        return {};
+    const SupportLayer *support_layer = object.get_support_layer_at_printz(layer.bottom_z(), EPSILON);
+    if (support_layer == nullptr || support_layer->support_fills.entities.empty())
+        return {};
+    const SlicingParameters &slicing = object.slicing_parameters();
+    const bool raft = slicing.has_raft() && support_layer->print_z < slicing.raft_contact_top_z + EPSILON;
+    Polygons covered;
+    std::function<void(const ExtrusionEntity &)> collect = [&](const ExtrusionEntity &ee) {
+        if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&ee)) {
+            for (const ExtrusionEntity *child : collection->entities)
+                collect(*child);
+        } else if (raft || ee.role() == erSupportMaterialInterface)
+            ee.polygons_covered_by_width(covered, float(SCALED_EPSILON));
+    };
+    collect(support_layer->support_fills);
+    if (covered.empty())
+        return {};
+    // Bridge the gaps between interface lines (Top interface spacing) so the contact is one area.
+    const float close = float(scale_(0.5 * std::max(0., object.config().support_interface_spacing.value) + 0.2));
+    ExPolygons area = intersection_ex(closing_ex(covered, close), layer.lslices);
+    if (layer.lower_layer != nullptr && ! area.empty())
+        area = diff_ex(area, layer.lower_layer->lslices);
+    return area;
+}
+
+// Appends ee to out without its parts inside area. Entities clear of area are copied whole (loops stay loops); clipped
+// pieces shorter than their width are dropped.
+static void clip_outside(const ExtrusionEntity &ee, const ExPolygons &area, ExtrusionEntitiesPtr &out)
+{
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&ee)) {
+        auto *copy = new ExtrusionEntityCollection();
+        copy->no_sort = collection->no_sort;
+        if (! collection->can_reverse())
+            copy->set_reverse();
+        for (const ExtrusionEntity *child : collection->entities)
+            clip_outside(*child, area, copy->entities);
+        if (copy->entities.empty())
+            delete copy;
+        else
+            out.push_back(copy);
+        return;
+    }
+    if (intersection_pl(ee.as_polylines(), area).empty()) {
+        out.push_back(ee.clone());
+        return;
+    }
+    auto clip_path = [&area, &out](const ExtrusionPath &path) {
+        ExtrusionEntityCollection pieces;
+        path.subtract_expolygons(area, &pieces);
+        for (ExtrusionEntity *piece : pieces.entities)
+            if (piece->length() < scale_(path.width))
+                delete piece;
+            else
+                out.push_back(piece);
+        pieces.entities.clear();
+    };
+    if (const auto *path = dynamic_cast<const ExtrusionPath *>(&ee))
+        clip_path(*path);
+    else if (const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&ee))
+        for (const ExtrusionPath &path : multi_path->paths)
+            clip_path(path);
+    else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&ee))
+        for (const ExtrusionPath &path : loop->paths)
+            clip_path(path);
+}
+
+// Rectilinear zigzag bottom fill of area (one collection per ExPolygon), at the angle Orca gives this layer's bottom surface.
+static std::vector<std::unique_ptr<ExtrusionEntityCollection>> rectilinear_fill(const Layer &layer, const LayerRegion &layerm, const ExPolygons &area)
+{
+    const PrintRegionConfig &config = layerm.region().config();
+    const PrintObject       &object = *layer.object();
+    const Flow               flow   = layerm.flow(frSolidInfill);
+    std::unique_ptr<Fill>    fill(Fill::new_from_type(ipRectilinear));
+    fill->set_bounding_box(object.bounding_box());
+    fill->layer_id = layer.id();
+    fill->z        = layer.print_z;
+    if (config.bottom_layer_direction.value >= 0.) {
+        fill->angle       = float(Geometry::deg2rad(config.bottom_layer_direction.value));
+        fill->fixed_angle = true;
+    } else {
+        fill->angle       = float(calculate_infill_rotation_angle(&object, layer.id(), config.solid_infill_direction.value,
+                                                                  config.solid_infill_rotate_template.value));
+        fill->fixed_angle = ! config.solid_infill_rotate_template.value.empty();
+    }
+    if (config.align_infill_direction_to_model) {
+        auto m = object.trafo().matrix();
+        fill->angle += atan2((float) m(1, 0), (float) m(0, 0));
+    }
+    fill->print_config        = &object.print()->config();
+    fill->print_object_config = &object.config();
+    fill->link_max_length     = coord_t(scale_(3. * flow.spacing()));
+
+    FillParams params;
+    params.density             = 1.f;
+    params.dont_adjust         = false;
+    params.anchor_length       = 1000.f;
+    params.anchor_length_max   = 1000.f;
+    params.resolution          = object.print()->config().resolution.value;
+    params.flow                = flow;
+    params.extrusion_role      = erBottomSurface;
+    params.using_internal_flow = false;
+    params.config              = &config;
+    params.pattern             = ipRectilinear;
+
+    std::vector<std::unique_ptr<ExtrusionEntityCollection>> out;
+    for (const ExPolygon &expolygon : area) {
+        ExtrusionEntitiesPtr entities;
+        fill->spacing = flow.spacing();
+        Surface surface(stBottom, expolygon);
+        fill->fill_surface_extrusion(&surface, params, entities);
+        for (ExtrusionEntity *entity : entities)
+            out.emplace_back(static_cast<ExtrusionEntityCollection *>(entity));
+    }
+    return out;
+}
+
+} // namespace support_contact
+
 // In sequential mode, process_layer is called once per each object and its copy,
 // therefore layers will contain a single entry and single_object_instance_idx will point to the copy of the object.
 // In non-sequential mode, process_layer is called per each print_z height with all object and support layers accumulated.
@@ -7263,6 +7394,8 @@ LayerResult GCode::process_layer(
                        point(1) >= bbox.min(1) && point(1) < bbox.max(1) &&
                        layer.lslices[i].contour.contains(point);
             };
+            // Patched: area resting directly on support interface / raft (support_contact_rectilinear), else empty.
+            const ExPolygons contact_area = support_contact::layer_area(layer);
 
             for (size_t region_id = 0; region_id < layer.regions().size(); ++ region_id) {
                 const LayerRegion *layerm = layer.regions()[region_id];
@@ -7276,11 +7409,40 @@ LayerResult GCode::process_layer(
                 // It is also necessary to save which extrusions are part of MM wiping and which are not.
                 // The process is almost the same for perimeters and infills - we will do it in a cycle that repeats twice:
                 std::vector<unsigned int> printing_extruders;
+                // Patched (support_contact_rectilinear): this region's part of the contact area, without strips narrower than
+                // one line (they keep their walls). Walls and fills are clipped out of it and the zigzag is added as infill.
+                ExPolygons           region_contact;
+                ExtrusionEntitiesPtr contact_fills;
+                if (! contact_area.empty()) {
+                    region_contact = opening_ex(intersection_ex(contact_area, to_expolygons(layerm->slices.surfaces)),
+                                                float(0.5 * layerm->flow(frSolidInfill).scaled_width()) - float(SCALED_EPSILON));
+                    for (std::unique_ptr<ExtrusionEntityCollection> &fill : support_contact::rectilinear_fill(layer, *layerm, region_contact)) {
+                        contact_fills.push_back(fill.get());
+                        split_perimeter_storage.emplace_back(std::move(fill));
+                    }
+                }
                 for (const ObjectByExtruder::Island::Region::Type entity_type : { ObjectByExtruder::Island::Region::INFILL, ObjectByExtruder::Island::Region::PERIMETERS }) {
-                    for (const ExtrusionEntity *ee : (entity_type == ObjectByExtruder::Island::Region::INFILL) ? layerm->fills.entities : layerm->perimeters.entities) {
+                    ExtrusionEntitiesPtr entities = (entity_type == ObjectByExtruder::Island::Region::INFILL) ? layerm->fills.entities : layerm->perimeters.entities;
+                    const size_t         n_layer_entities = entities.size();
+                    if (entity_type == ObjectByExtruder::Island::Region::INFILL)
+                        entities.insert(entities.end(), contact_fills.begin(), contact_fills.end());
+                    for (size_t entity_idx = 0; entity_idx < entities.size(); ++ entity_idx) {
+                        const ExtrusionEntity *ee = entities[entity_idx];
+                        const bool contact_fill = entity_idx >= n_layer_entities;
                         // extrusions represents infill or perimeter extrusions of a single island.
                         assert(dynamic_cast<const ExtrusionEntityCollection*>(ee) != nullptr);
-                        const auto *extrusions = static_cast<const ExtrusionEntityCollection*>(ee);
+                        const auto *original   = static_cast<const ExtrusionEntityCollection*>(ee);
+                        const auto *extrusions = original;
+                        if (! contact_fill && ! region_contact.empty()) {
+                            auto clipped = std::make_unique<ExtrusionEntityCollection>();
+                            clipped->no_sort = original->no_sort;
+                            if (! original->can_reverse())
+                                clipped->set_reverse();
+                            for (const ExtrusionEntity *child : original->entities)
+                                support_contact::clip_outside(*child, region_contact, clipped->entities);
+                            split_perimeter_storage.emplace_back(std::move(clipped));
+                            extrusions = split_perimeter_storage.back().get();
+                        }
                         if (extrusions->entities.empty()) // This shouldn't happen but first_point() would fail.
                             continue;
 
@@ -7360,7 +7522,8 @@ LayerResult GCode::process_layer(
                             split_perimeter_storage.emplace_back(std::move(inner_perimeters));
                             process_extrusions(split_perimeter_storage.back().get(), nullptr, false);
                         } else {
-                            process_extrusions(extrusions, extrusions, true);
+                            // Wiping overrides are keyed by the layer's own collection; the contact zigzag has none.
+                            process_extrusions(extrusions, contact_fill ? nullptr : original, ! contact_fill);
                         }
                     }
                 }

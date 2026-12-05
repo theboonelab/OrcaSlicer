@@ -1364,6 +1364,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,               support_object_first_layer_gap))
     ((ConfigOptionFloatOrPercent,      support_interface_xy_distance))
     ((ConfigOptionFloat,               support_base_min_width))
+    ((ConfigOptionBool,                support_contact_rectilinear))
     ((ConfigOptionBool,                support_ironing))
     ((ConfigOptionEnum<InfillPattern>, support_ironing_pattern))
     ((ConfigOptionPercent,             support_ironing_flow))

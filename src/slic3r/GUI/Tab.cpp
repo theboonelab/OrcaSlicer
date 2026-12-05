@@ -3374,6 +3374,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("support_object_first_layer_gap", "support_settings_advanced#supportobject-first-layer-gap");
         optgroup->append_single_option_line("support_interface_xy_distance", "support_settings_advanced#supportobject-xy-distance");
         optgroup->append_single_option_line("support_base_min_width", "support_settings_advanced#supportobject-xy-distance");
+        optgroup->append_single_option_line("support_contact_rectilinear", "support_settings_advanced#supportobject-xy-distance");
         optgroup->append_single_option_line("bridge_no_support", "support_settings_advanced#dont-support-bridges");
         optgroup->append_single_option_line("max_bridge_length", "support_settings_advanced#max-bridge-length");
         optgroup->append_single_option_line("independent_support_layer_height", "support_settings_advanced#independent-support-layer-height");

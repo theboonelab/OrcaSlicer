@@ -1102,6 +1102,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
         toggle_line(el, !support_is_tree, -1, _L("Tree supports use the Support/object XY distance for interface and base alike."));
     toggle_field("support_interface_xy_distance", have_support_material, -1, support_reason);
     toggle_field("support_base_min_width", have_support_material, -1, support_reason);
+    toggle_field("support_contact_rectilinear", have_support_material, -1, support_reason);
 
     for (auto el : { "support_interface_filament",
         "support_interface_loop_pattern", "support_bottom_interface_spacing" })

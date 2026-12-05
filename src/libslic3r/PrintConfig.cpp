@@ -7403,6 +7403,16 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(1.));
 
+    def = this->add("support_contact_rectilinear", coBool);
+    def->label = L("Rectilinear only on support contact");
+    def->category = L("Support");
+    def->tooltip = L("Every part of an object layer that rests directly on the support interface or on the raft (Top Z distance 0) "
+                     "prints as rectilinear zigzag bottom fill only: walls, gap fill and other infill over that area are left out. "
+                     "The zigzag prints at the bottom surface speed (First layer infill speed) and bottom surface flow. "
+                     "Strips narrower than one line keep their walls.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("support_angle", coFloat);
     def->label = L("Pattern angle");
     def->category = L("Support");
