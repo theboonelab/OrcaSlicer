@@ -9248,8 +9248,11 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             m_config.apply(print.get_print_region(&region - &by_region.front()).config());
             // BBS: for first layer, we always print wall firstly to get better bed adhesive force
             // This behaviour is same with cura
+            // Patched (raft_contact_infill_first): an object's first layer on a raft prints its walls after the fill.
+            const bool region_infill_first = m_config.is_infill_first.value ||
+                (m_config.raft_contact_infill_first.value && this->object_layer_over_raft());
             const bool should_print = is_first_layer ? !is_infill_first
-                : (m_config.is_infill_first == is_infill_first);
+                : (region_infill_first == is_infill_first);
             if (!should_print) continue;
 
             // Build the printed prefix once in emission order, scoped to this
@@ -9805,7 +9808,14 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     auto _mm3_per_mm = path.mm3_per_mm * this->config().print_flow_ratio;
     _mm3_per_mm *= filament_flow_ratio;
 
-    if (path.role() == erTopSolidInfill) {
+    // Patched (raft_contact_bottom_flow): on an object's first layer on a raft, every object line (walls, gap fill, any
+    // fill but ironing) takes the Bottom surface flow ratio in place of its own role ratio, as the bottom surface does.
+    const bool raft_contact_flow = m_config.raft_contact_bottom_flow.value && this->object_layer_over_raft() &&
+        (is_perimeter(path.role()) || path.role() == erGapFill || (is_infill(path.role()) && path.role() != erIroning));
+
+    if (raft_contact_flow) {
+        _mm3_per_mm *= m_config.bottom_solid_infill_flow_ratio;
+    } else if (path.role() == erTopSolidInfill) {
         _mm3_per_mm *= NOZZLE_CONFIG(top_solid_infill_flow_ratio);
     } else if (path.role() == erBottomSurface) {
         _mm3_per_mm *= m_config.bottom_solid_infill_flow_ratio;
@@ -9818,7 +9828,9 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     }
 
     if (m_config.set_other_flow_ratios) {
-        if (path.role() == erExternalPerimeter) {
+        if (raft_contact_flow) {
+            // Patched (raft_contact_bottom_flow): already set above.
+        } else if (path.role() == erExternalPerimeter) {
             _mm3_per_mm *= m_config.outer_wall_flow_ratio;
         } else if (path.role() == erPerimeter) {
             _mm3_per_mm *= m_config.inner_wall_flow_ratio;

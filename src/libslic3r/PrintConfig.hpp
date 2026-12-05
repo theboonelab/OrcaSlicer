@@ -1309,6 +1309,9 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionPercent,             raft_first_layer_density))
     ((ConfigOptionFloat,               raft_first_layer_expansion))
     ((ConfigOptionInt,                 raft_layers))
+    // Patched: an object's first layer on a raft.
+    ((ConfigOptionBool,                raft_contact_bottom_flow))
+    ((ConfigOptionBool,                raft_contact_infill_first))
     ((ConfigOptionEnum<SeamPosition>,  seam_position))
     ((ConfigOptionBool,                staggered_inner_seams))
     ((ConfigOptionFloat,               slice_closing_radius))

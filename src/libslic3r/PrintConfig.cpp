@@ -6095,6 +6095,23 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(1.5));
 
+    // Patched: an object's first layer on a raft.
+    def = this->add("raft_contact_bottom_flow", coBool);
+    def->label = L("Bottom surface flow on raft contact");
+    def->category = L("Support");
+    def->tooltip = L("On an object's first layer on a raft, every line of the object (walls, gap fill and all fill) prints with the "
+                     "Bottom surface flow ratio instead of its own flow ratio, as the bottom surface does. Other layers are unchanged.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("raft_contact_infill_first", coBool);
+    def->label = L("Fill before walls on raft contact");
+    def->category = L("Support");
+    def->tooltip = L("On an object's first layer on a raft, the fill (bottom surface, gap fill, solid infill) prints before the walls. "
+                     "Other layers keep their usual wall and infill order.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("raft_first_layer_density", coPercent);
     def->label = L("First layer density");
     def->category = L("Support");
