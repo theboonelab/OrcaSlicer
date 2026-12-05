@@ -980,8 +980,22 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // when m_enable_pre_heating — single-nozzle printers (X1/P1/A1/H2S, flag false) never reach it.
         // Every input is a const reference bundled from GCodeProcessor members; the injector never
         // mutates GCodeProcessor state.
+        // Orca (X2D pre-heat): one "M109 S<temp> T<heater>" of the exported g-code (output line id, physical heater).
+        struct HeaterWait {
+            unsigned int line_id;
+            int          heater;
+            int          temp;
+        };
+
         class PreCoolingInjector {
         public:
+            // Orca (X2D): physical heater of each filament (filament_map -> physical_extruder_map); empty = stock
+            // T mapping. Each pre-heat / pre-cool line names the heater of the filament it is for.
+            std::vector<int> filament_heaters;
+            // Orca (X2D): the exported g-code's M109 waits, by line id. A pre-heat aims at what the toolchange
+            // at its window's end waits for.
+            std::vector<HeaterWait> heater_waits;
+
             struct ExtruderFreeBlock {
                 unsigned int free_lower_gcode_id;
                 unsigned int free_upper_gcode_id;
@@ -1299,6 +1313,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // NOZZLE_CHANGE_* emission the builder keys off.
         std::vector<ExtruderPreHeating::FilamentUsageBlock> m_filament_blocks;
         std::vector<ExtruderPreHeating::ExtruderUsageBlcok>  m_extruder_blocks;
+        std::vector<HeaterWait> m_heater_waits; // Orca (X2D pre-heat), filled with the blocks
         unsigned int m_machine_start_gcode_end_line_id{ (unsigned int) (-1) };
         unsigned int m_machine_end_gcode_start_line_id{ (unsigned int) (-1) };
         // Set when the MACHINE_END_GCODE_START tag is seen during the streaming parse; tells

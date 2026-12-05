@@ -1625,6 +1625,7 @@ void GCodeProcessor::run_post_process()
     // builder keys off; the MACHINE_*_GCODE_* markers come from the machine g-code templates.
     m_filament_blocks.clear();
     m_extruder_blocks.clear();
+    m_heater_waits.clear();
     m_machine_start_gcode_end_line_id = (unsigned int) (-1);
     m_machine_end_gcode_start_line_id = (unsigned int) (-1);
     // the first use of an extruder emits no nozzle-change tag, so seed a dummy leading block
@@ -1705,6 +1706,25 @@ void GCodeProcessor::run_post_process()
             if (tag == Machine_End_GCode_Start_Tag) { m_machine_end_gcode_start_line_id = line_id; return; }
         }
 
+        // Orca (X2D pre-heat): "M109 S<temp> T<heater>" — the custom change filament g-code waits for the new hotend.
+        if (GLine::cmd_starts_with(gcode_line, "M109") && gcode_line.size() > skips + 4 && (gcode_line[skips + 4] == ' ' || gcode_line[skips + 4] == '\t')) {
+            const size_t comment = gcode_line.find(';', skips);
+            std::istringstream str(gcode_line.substr(skips + 4, comment == std::string::npos ? std::string::npos : comment - skips - 4));
+            int temp = -1, heater = -1;
+            std::string word;
+            while (str >> word) {
+                if (word.size() < 2 || !isdigit((unsigned char) word[1]))
+                    continue;
+                if (word[0] == 'S')
+                    temp = atoi(word.c_str() + 1);
+                else if (word[0] == 'T')
+                    heater = atoi(word.c_str() + 1);
+            }
+            if (temp > 0 && heater >= 0)
+                m_heater_waits.push_back({ (unsigned int) line_id, heater, temp });
+            return;
+        }
+
         // filament-change commands: T<fid>, ;VT<fid>, M1020 S<fid>, each optionally " H<nozzle_id>"
         if (GLine::cmd_starts_with(gcode_line, "T")) {
             std::istringstream str(gcode_line.substr(skips + 1)); // skip whitespace and 'T'
@@ -1713,6 +1733,12 @@ void GCodeProcessor::run_post_process()
             if (!str.fail() && 0 <= fid && fid < 255) {
                 int nozzle_id = -1; char param;
                 while (str >> param) { if (param == 'H') { if (!(str >> nozzle_id)) BOOST_LOG_TRIVIAL(warning) << "Invalid nozzle id format in T command: " << gcode_line; break; } }
+                // Orca (X2D): on two single-nozzle hotends a Change Filament g-code's "H<n>" is the physical hotend
+                // (X2D: H1 = main), not Orca's nozzle id; reading it as one put the block on the other extruder.
+                // The filament's own nozzle (filament_map) is the right one.
+                if (m_physical_extruder_map.size() == 2 && !m_handle_hotend_as_extruder &&
+                    std::all_of(m_extruder_max_nozzle_count.begin(), m_extruder_max_nozzle_count.end(), [](int n) { return n <= 1; }))
+                    nozzle_id = -1;
                 handle_filament_change(fid, line_id, nozzle_id);
             }
             return;
@@ -2037,6 +2063,13 @@ void GCodeProcessor::run_second_pass_injection()
                 m_machine_end_gcode_start_line_id,
                 m_result.extruder_types,
                 m_nozzle_diameter);
+            // Orca (X2D): heater per filament from filament_map, not from nozzle ids. The custom change filament
+            // g-code's "T<filament> H<hotend>" names the physical hotend, which the usage-block builder reads as a
+            // nozzle id, so blocks keyed off those lines carry the other extruder.
+            if (m_physical_extruder_map.size() == 2 && !m_handle_hotend_as_extruder)
+                for (int ext : m_filament_maps)
+                    injector.filament_heaters.push_back(ext >= 0 && ext < 2 ? m_physical_extruder_map[ext] : -1);
+            injector.heater_waits = m_heater_waits;
             injector.build_extruder_free_blocks(m_filament_blocks, m_extruder_blocks);
             injector.process_pre_cooling_and_heating(inserted_operation_lines);
 
@@ -2067,8 +2100,6 @@ void GCodeProcessor::run_second_pass_injection()
     std::string gcode_line;
     unsigned int line_id = 0;
     auto op_it = inserted_operation_lines.begin();
-    const bool two_hotends   = m_physical_extruder_map.size() == 2;
-    int        active_hotend = -1;
     std::vector<char> buffer(65536 * 10, 0);
     for (;;) {
         size_t cnt_read = ::fread(buffer.data(), 1, buffer.size(), in.f);
@@ -2090,18 +2121,6 @@ void GCodeProcessor::run_second_pass_injection()
                 gcode_line += *it++;
             if (eol) {
                 ++line_id;
-                // Hotend that is down: the last "T<filament> H<hotend>" line (two-hotend printers whose change_filament
-                // G-code names the hotend).
-                if (two_hotends) {
-                    const size_t t = gcode_line.find_first_not_of(" \t");
-                    if (t != std::string::npos && gcode_line[t] == 'T' && t + 1 < gcode_line.size() && isdigit((unsigned char) gcode_line[t + 1])) {
-                        size_t p = t + 1;
-                        while (p < gcode_line.size() && isdigit((unsigned char) gcode_line[p])) ++ p;
-                        const size_t h = gcode_line.find_first_not_of(" \t", p);
-                        if (h != p && h != std::string::npos && gcode_line[h] == 'H' && h + 1 < gcode_line.size() && isdigit((unsigned char) gcode_line[h + 1]))
-                            active_hotend = int(strtol(gcode_line.c_str() + h + 1, nullptr, 10));
-                    }
-                }
                 // Splice any injector lines registered at this output line id. They are appended to the
                 // end of the current line's text (which already carries its EOL), so they land AFTER
                 // this line. PlaceholderReplace / TimePredict / ExtruderChangePredict are handled in the
@@ -2111,16 +2130,6 @@ void GCodeProcessor::run_second_pass_injection()
                         switch (elem.second) {
                         case TimeProcessor::InsertLineType::PreCooling:
                         case TimeProcessor::InsertLineType::PreHeating:
-                            // A pre-cool / pre-heat is for the idle hotend. On the X2D (physical_extruder_map 1,0) Orca
-                            // writes them for the hotend that is printing: retarget such a line to the other hotend.
-                            if (two_hotends && active_hotend >= 0 && elem.first.size() > 7 && elem.first.compare(0, 6, "M104 T") == 0 &&
-                                elem.first[6] - '0' == active_hotend && ! isdigit((unsigned char) elem.first[7])) {
-                                std::string retargeted = elem.first;
-                                retargeted[6] = char('0' + (1 - active_hotend));
-                                gcode_line += retargeted;
-                            } else
-                                gcode_line += elem.first;
-                            break;
                         case TimeProcessor::InsertLineType::FilamentChangePredict:
                             gcode_line += elem.first;
                             break;
@@ -2208,6 +2217,25 @@ void GCodeProcessor::PreCoolingInjector::process_pre_cooling_and_heating(TimePro
             bool apply_pre_heating = is_end ? false : true;
             float curr_temp = get_nozzle_temp(iter->last_filament_id, false, true, false);
             float target_temp = get_nozzle_temp(iter->next_filament_id, false, false, !iter->ignore_cooling_before_tower);
+            // Orca (X2D): aim the pre-heat at what the toolchange at this window's end waits for (its first
+            // "M109 S<temp> T<heater>" before the next extrusion, e.g. raised by filament_raft_contact_temp_offset)
+            // instead of the filament's plain nozzle temperature; same preheat delta.
+            if (apply_pre_heating && iter->next_filament_id >= 0 && iter->next_filament_id < (int) filament_heaters.size()) {
+                const int  heater = filament_heaters[iter->next_filament_id];
+                const auto from   = std::lower_bound(moves.begin(), moves.end(), iter->free_upper_gcode_id,
+                                                     [](const GCodeProcessorResult::MoveVertex& a, unsigned int id) { return a.gcode_id < id; });
+                const auto first_extrusion = std::find_if(from, moves.end(), [](const GCodeProcessorResult::MoveVertex& m) { return m.type == EMoveType::Extrude; });
+                const unsigned int limit   = first_extrusion == moves.end() ? std::numeric_limits<unsigned int>::max() : first_extrusion->gcode_id;
+                for (auto w = std::lower_bound(heater_waits.begin(), heater_waits.end(), iter->free_upper_gcode_id,
+                                               [](const HeaterWait& a, unsigned int id) { return a.line_id < id; });
+                     w != heater_waits.end() && w->line_id < limit; ++w)
+                    if (w->heater == heater) {
+                        target_temp = (float) w->temp;
+                        if (!iter->ignore_cooling_before_tower && iter->next_filament_id < (int) filament_preheat_temperature_delta.size())
+                            target_temp -= (float) filament_preheat_temperature_delta[iter->next_filament_id];
+                        break;
+                    }
+            }
             // X2D temporary workaround: only apply temp offset when extruder types are mixed
             if (has_filament_switcher && has_mixed_extruder_types && apply_pre_heating) {
                 float print_temp = get_nozzle_temp(iter->next_filament_id, false, false, false);
@@ -2374,7 +2402,11 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
             if (handle_hotend_as_extruder) {
                 M104_line += (" I" + std::to_string(target_filament == -1 ? next_filament_idx : target_filament));
             } else if (target_extruder != -1) {
-                M104_line += (" T" + std::to_string(target_extruder < (int) physical_extruder_map.size() ? physical_extruder_map[target_extruder] : target_extruder));
+                // Orca (X2D): the heater of the filament the line is for (last filament for a pre-cool, next for a
+                // pre-heat or a window with no last filament), when known.
+                const int f      = target_filament >= 0 ? target_filament : next_filament_idx;
+                const int heater = f >= 0 && f < (int) filament_heaters.size() ? filament_heaters[f] : -1;
+                M104_line += (" T" + std::to_string(heater >= 0 ? heater : target_extruder < (int) physical_extruder_map.size() ? physical_extruder_map[target_extruder] : target_extruder));
             }
 
             M104_line += " S" + std::to_string(target_temp);
@@ -2414,8 +2446,8 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
         add_M104_lines(block.free_lower_gcode_id, extruder_id, clamped_target, block.last_filament_id, false, block.next_filament_id, block.next_nozzle_id, TimeProcessor::InsertLineType::PreCooling, "Multi extruder pre cooling");
         return;
     }
-    if (!pre_cooling && pre_heating) {
-        // only perform heating
+    // only perform heating: start so the target is reached at the window's end, or at its start if that is later
+    auto heat_only = [&]() {
         if (target_temp <= curr_temp)
             return;
         float heating_start_time = move_iter_upper->time[valid_machine_id] - (target_temp - curr_temp) / ext_heating_rate;
@@ -2427,6 +2459,9 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
             heating_move_iter = adjust_iter(heating_move_iter, move_iter_lower, move_iter_upper, false);
             add_M104_lines(heating_move_iter->gcode_id, extruder_id, target_temp, block.next_filament_id, true, block.next_filament_id, block.next_nozzle_id, TimeProcessor::InsertLineType::PreHeating, "Multi extruder pre heating");
         }
+    };
+    if (!pre_cooling && pre_heating) {
+        heat_only();
         return;
     }
     // perform cooling first and then perform heating
@@ -2434,16 +2469,22 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
     float heating_temp = target_temp - mid_temp;
     float heating_start_time = move_iter_upper->time[valid_machine_id] - heating_temp / ext_heating_rate;
     auto heating_move_iter = std::upper_bound(move_iter_lower, move_iter_upper + 1, heating_start_time, [valid_machine_id = this->valid_machine_id](float time, const GCodeProcessorResult::MoveVertex& a) { return time < a.time[valid_machine_id]; });
-    if (heating_move_iter == move_iter_lower)
+    // Orca: no time to cool first (e.g. the idle hotend's first use after a short raft). Stock emitted nothing here,
+    // so the hotend sat at its start temperature until the toolchange's M109; heat only instead.
+    if (heating_move_iter == move_iter_lower) {
+        heat_only();
         return;
+    }
     --heating_move_iter;
     heating_move_iter = adjust_iter(heating_move_iter, move_iter_lower, move_iter_upper, false);
 
     // get the insert pos of heat cmd and recalculate time gap and delta temp
     float real_cooling_time = heating_move_iter->time[valid_machine_id] - move_iter_lower->time[valid_machine_id];
     int real_delta_temp = std::min((int) (real_cooling_time * ext_cooling_rate), (int) curr_temp);
-    if (real_delta_temp == 0)
+    if (real_delta_temp == 0) {
+        heat_only();
         return;
+    }
     int cooling_temp = std::max((int) room_temperature, (int) curr_temp - real_delta_temp);
     add_M104_lines(block.free_lower_gcode_id, extruder_id, cooling_temp, block.last_filament_id, false, block.next_filament_id, block.next_nozzle_id, TimeProcessor::InsertLineType::PreCooling, "Multi extruder pre cooling");
     add_M104_lines(heating_move_iter->gcode_id, extruder_id, target_temp, block.next_filament_id, true, block.next_filament_id, block.next_nozzle_id, TimeProcessor::InsertLineType::PreHeating, "Multi extruder pre heating");
@@ -3772,6 +3813,7 @@ void GCodeProcessor::reset()
     // reset the first-pass usage-block state (rebuilt each run_post_process).
     m_filament_blocks.clear();
     m_extruder_blocks.clear();
+    m_heater_waits.clear();
     m_machine_start_gcode_end_line_id = (unsigned int) (-1);
     m_machine_end_gcode_start_line_id = (unsigned int) (-1);
     m_skip_end_gcode_delays = false;
