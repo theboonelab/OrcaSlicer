@@ -52,7 +52,12 @@ Flow LayerRegion::flow(FlowRole role) const
 
 Flow LayerRegion::flow(FlowRole role, double layer_height) const
 {
-    return m_region->flow(*m_layer->object(), role, layer_height, m_layer->id() == 0);
+    // Patched (raft_contact_initial_line_width): an object's first layer on a raft also takes the Initial layer line width.
+    const PrintObject &object      = *m_layer->object();
+    const size_t       raft_layers = object.slicing_parameters().raft_layers();
+    const bool first_layer = m_layer->id() == 0 ||
+        (object.config().raft_contact_initial_line_width.value && raft_layers > 0 && m_layer->id() == raft_layers);
+    return m_region->flow(object, role, layer_height, first_layer);
 }
 
 Flow LayerRegion::bridging_flow(FlowRole role, bool thick_bridge) const

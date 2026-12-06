@@ -6112,6 +6112,14 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("raft_contact_initial_line_width", coBool);
+    def->label = L("Initial layer line width on raft contact");
+    def->category = L("Support");
+    def->tooltip = L("On an object's first layer on a raft, every line of the object (walls and fill) uses the Initial layer "
+                     "line width, as the raft's first layer does. Other layers keep their own line widths.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("raft_first_layer_density", coPercent);
     def->label = L("First layer density");
     def->category = L("Support");
