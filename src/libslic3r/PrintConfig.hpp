@@ -1346,6 +1346,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     // Spacing between support material lines (the hatching distance).
     ((ConfigOptionFloat,               support_base_pattern_spacing))
     ((ConfigOptionFloat,               support_expansion))
+    ((ConfigOptionBool,                support_top_contact_expansion))
     ((ConfigOptionFloatsNullable,      support_speed))
     ((ConfigOptionEnum<SupportMaterialStyle>, support_style))
 

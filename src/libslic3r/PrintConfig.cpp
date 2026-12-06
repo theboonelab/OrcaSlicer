@@ -7479,6 +7479,16 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("support_top_contact_expansion", coBool);
+    def->label = L("Expand top interface layer");
+    def->category = L("Support");
+    def->tooltip = L("Apply Normal support expansion to the topmost interface layer too (the layer the object prints on), "
+                     "so it reaches past the object's outline like the layers below it. Off: that layer stops at the object's "
+                     "outline and only the layers below get the expansion. Normal supports only; no effect when "
+                     "Normal support expansion is 0 or less.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("support_angle", coFloat);
     def->label = L("Pattern angle");
     def->category = L("Support");

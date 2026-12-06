@@ -1822,6 +1822,15 @@ static inline std::tuple<Polygons, Polygons, double> detect_contacts(
             polygons_append(contact_polygons, diff_polygons);
         } // for each layer.region
 
+        // Orca patch (support_top_contact_expansion): overhang_polygons already carry Normal support expansion
+        // (detect_overhangs), but the loop above clips them to this layer's own regions, so the expansion survives only
+        // in the layers below (projected from overhang_polygons). Keep it on the top contact as well: the whole
+        // expanded overhang minus the lower layer, same trim as above.
+        if (object_config.support_top_contact_expansion.value && object_config.support_expansion.value > 0 && !contact_polygons.empty()) {
+            slices_margin_update(std::min(lower_layer_offset, float(scale_(gap_xy))), no_interface_offset);
+            polygons_append(contact_polygons, diff(overhang_polygons, slices_margin.polygons));
+        }
+
         if (has_enforcer)
             if (const Polygons& enforcer_polygons_src = annotations.enforcers_layers[layer_id]; !enforcer_polygons_src.empty()) {
                 // Enforce supports (as if with 90 degrees of slope) for the regions covered by the enforcer meshes.
