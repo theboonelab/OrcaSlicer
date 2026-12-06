@@ -44,7 +44,7 @@ struct SlicingParameters
     size_t      raft_layers() const { return base_raft_layers + interface_raft_layers; }
 
     // Is the 1st object layer height fixed, or could it be varied?
-    bool        first_object_layer_height_fixed()  const { return ! has_raft() || first_object_layer_bridging; }
+    bool        first_object_layer_height_fixed()  const { return ! has_raft() || first_object_layer_bridging || first_object_layer_raft_contact_height; }
 
     // Height of the object to be printed. This value does not contain the raft height.
     coordf_t    object_print_z_height() const { return object_print_z_max - object_print_z_min; }
@@ -85,6 +85,9 @@ struct SlicingParameters
 
     // If the object is printed over a non-soluble raft, the first layer may be printed with a briding flow.
     bool 		first_object_layer_bridging { false };
+
+    // Patched (raft_contact_first_layer_height): over a raft, the first object layer is fixed at that height.
+    bool        first_object_layer_raft_contact_height { false };
 
     // Zero-gap interface flags for top / bottom / raft contact.
     bool        zero_gap_interface_top { false };
@@ -139,6 +142,7 @@ inline bool equal_layering(const SlicingParameters &sp1, const SlicingParameters
             sp1.first_print_layer_height            == sp2.first_print_layer_height             &&
             sp1.first_object_layer_height           == sp2.first_object_layer_height            &&
             sp1.first_object_layer_bridging         == sp2.first_object_layer_bridging          &&
+            sp1.first_object_layer_raft_contact_height == sp2.first_object_layer_raft_contact_height &&
             // BBS: following  are not required for equal layer height.
             // Since the z-gap diff may be multiple of layer height.
 #if 0

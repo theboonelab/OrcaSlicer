@@ -3338,11 +3338,14 @@ void TabPrint::build()
 
         optgroup = page->new_optgroup(L("Raft"), L"param_raft");
         optgroup->append_single_option_line("raft_layers", "support_settings_raft");
+        optgroup->append_single_option_line("raft_layer_height", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_distance", "support_settings_raft");
         optgroup->append_single_option_line("raft_expansion", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_bottom_flow", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_infill_first", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_initial_line_width", "support_settings_raft");
+        optgroup->append_single_option_line("raft_contact_first_layer_height", "support_settings_raft");
+        optgroup->append_single_option_line("raft_contact_elefant_foot_compensation", "support_settings_raft");
 
         optgroup = page->new_optgroup(L("Filament for Supports"), L"param_support_filament");
         optgroup->append_single_option_line("support_filament", "support_settings_filament#base");

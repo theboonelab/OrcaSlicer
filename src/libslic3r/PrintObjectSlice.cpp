@@ -1447,8 +1447,9 @@ void PrintObject::slice_volumes()
         const size_t num_extruders = print->config().filament_diameter.size();
         const auto   xy_hole_scaled = (num_extruders > 1 && this->is_mm_painted()) ? scaled<float>(0.f) : scaled<float>(m_config.xy_hole_compensation.value);
         const auto   xy_contour_scaled            = (num_extruders > 1 && this->is_mm_painted()) ? scaled<float>(0.f) : scaled<float>(m_config.xy_contour_compensation.value);
-        const float  elephant_foot_compensation_scaled = (m_config.raft_layers == 0) ?
+        const float  elephant_foot_compensation_scaled = (m_config.raft_layers == 0 || m_config.raft_contact_elefant_foot_compensation.value) ?
         	// Only enable Elephant foot compensation if printing directly on the print bed.
+            // Patched (raft_contact_elefant_foot_compensation): or on a raft, when asked.
             float(scale_(m_config.elefant_foot_compensation.value)) :
         	0.f;
         // Uncompensated slices for the layers in case the Elephant foot compensation is applied.

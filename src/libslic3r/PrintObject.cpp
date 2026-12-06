@@ -1541,6 +1541,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "mmu_segmented_region_interlocking_depth"
             || opt_key == "raft_layers"
             || opt_key == "raft_contact_distance"
+            || opt_key == "raft_contact_first_layer_height"
+            || opt_key == "raft_layer_height"
             || opt_key == "slice_closing_radius"
             || opt_key == "slicing_mode"
             || opt_key == "slowdown_for_curled_perimeters"
@@ -1556,6 +1558,7 @@ bool PrintObject::invalidate_state_by_config_options(
             steps.emplace_back(posSlice);
 		} else if (
                opt_key == "elefant_foot_compensation"
+            || opt_key == "raft_contact_elefant_foot_compensation"
             || opt_key == "elefant_foot_compensation_layers"
             || opt_key == "elefant_foot_layers_density"
             || opt_key == "support_top_z_distance"

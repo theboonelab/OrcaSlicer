@@ -1143,6 +1143,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     toggle_line("raft_contact_bottom_flow", have_raft, -1, _L("Add raft layers to show this setting."));
     toggle_line("raft_contact_infill_first", have_raft, -1, _L("Add raft layers to show this setting."));
     toggle_line("raft_contact_initial_line_width", have_raft, -1, _L("Add raft layers to show this setting."));
+    toggle_line("raft_contact_first_layer_height", have_raft, -1, _L("Add raft layers to show this setting."));
+    toggle_line("raft_contact_elefant_foot_compensation", have_raft, -1, _L("Add raft layers to show this setting."));
+    toggle_line("raft_layer_height", have_raft, -1, _L("Add raft layers to show this setting."));
     // Orca: Slim, Strong and Hybrid tree supports size their raft by first layer expansion only.
     toggle_field("raft_expansion", !(is_tree(support_type) && (support_style == smsTreeSlim || support_style == smsTreeStrong || support_style == smsTreeHybrid)), -1,
                  _L("Slim, Strong and Hybrid tree supports use first layer expansion instead of raft expansion."));

@@ -6120,6 +6120,35 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("raft_contact_first_layer_height", coFloat);
+    def->label = L("First layer height on raft");
+    def->category = L("Support");
+    def->tooltip = L("Height of an object's first layer on a raft. It applies to the whole layer, support printed on it included. "
+                     "The layers above keep the normal layer height. 0 uses the normal layer height.");
+    def->sidetext = L("mm");	// millimeters, CIS languages need translation
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def = this->add("raft_contact_elefant_foot_compensation", coBool);
+    def->label = L("Elephant foot compensation on raft");
+    def->category = L("Support");
+    def->tooltip = L("Apply the Elephant foot compensation to an object's first layers on a raft, as on the build plate: "
+                     "the object's first layer on the raft shrinks by the full value, tapering off over the "
+                     "Elephant foot compensation layers.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("raft_layer_height", coFloat);
+    def->label = L("Raft layer height");
+    def->category = L("Support");
+    def->tooltip = L("Height of the raft layers above its first layer (the first layer uses the First layer height). "
+                     "0 = automatic: the larger of the layer height and 75% of the support nozzle diameter.");
+    def->sidetext = L("mm");	// millimeters, CIS languages need translation
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
     def = this->add("raft_first_layer_density", coPercent);
     def->label = L("First layer density");
     def->category = L("Support");

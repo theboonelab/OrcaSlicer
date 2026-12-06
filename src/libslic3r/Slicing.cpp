@@ -210,6 +210,17 @@ SlicingParameters SlicingParameters::create_from_config(
         params.first_object_layer_bridging  = false;
         params.contact_raft_layer_height    = std::max(params.layer_height, 0.75 * support_material_interface_extruder_dmr);
         params.first_object_layer_height    = params.layer_height;
+        // Patched (raft_layer_height): raft layers above the first one at a set height.
+        if (object_config.raft_layer_height.value > 0) {
+            params.base_raft_layer_height      = object_config.raft_layer_height.value;
+            params.interface_raft_layer_height = object_config.raft_layer_height.value;
+            params.contact_raft_layer_height   = object_config.raft_layer_height.value;
+        }
+        // Patched (raft_contact_first_layer_height): the object's first layer on the raft at a set height.
+        if (object_config.raft_contact_first_layer_height.value > 0) {
+            params.first_object_layer_height              = object_config.raft_contact_first_layer_height.value;
+            params.first_object_layer_raft_contact_height = true;
+        }
     }
 
     if (params.has_raft()) {

@@ -2769,6 +2769,11 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
             }
             if (initial_layer_print_height > first_layer_min_nozzle_diameter)
                 return {L("Layer height cannot exceed nozzle diameter."), object, "initial_layer_print_height"};
+            // Patched (raft_contact_first_layer_height, raft_layer_height): set heights over a raft.
+            if (object->has_raft() && object->config().raft_contact_first_layer_height.value > min_nozzle_diameter)
+                return {L("Layer height cannot exceed nozzle diameter."), object, "raft_contact_first_layer_height"};
+            if (object->has_raft() && object->config().raft_layer_height.value > min_nozzle_diameter)
+                return {L("Layer height cannot exceed nozzle diameter."), object, "raft_layer_height"};
 
             // validate layer_height
             double layer_height = object->config().layer_height.value;
