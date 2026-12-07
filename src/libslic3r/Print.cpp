@@ -5539,9 +5539,9 @@ void Print::_make_wipe_tower()
 
                 // Prime volume per-filament: the tower now picks extruder-change vs nozzle-change
                 // (carousel) internally per plan layer, so pass both candidates (BBS pattern).
-                // Patched: the process prime volume is the filament-change prime of every filament
-                // (one setting instead of one per filament preset); the hotend-change prime stays per filament.
-                float wipe_volume_ec = (float) m_config.prime_volume;
+                float wipe_volume_ec = filament_id < m_config.filament_prime_volume.values.size()
+                    ? m_config.filament_prime_volume.values[filament_id]
+                    : (float) m_config.prime_volume;
                 float wipe_volume_nc = filament_id < m_config.filament_prime_volume_nc.values.size()
                     ? m_config.filament_prime_volume_nc.values[filament_id]
                     : (float) m_config.prime_volume;

@@ -5342,9 +5342,6 @@ void TabFilament::toggle_options()
             std::any_of(max_nozzle_counts->values.begin(), max_nozzle_counts->values.end(),
                         [](int v) { return v > 1 && v != ConfigOptionIntsNullable::nil_value(); });
         toggle_line("filament_prime_volume", type1_tower, -1, _L("Select wipe tower Type 1 in the printer settings to use this setting."));
-        // Patched: the process prime volume (Others > Prime tower) is used for every filament instead.
-        toggle_option("filament_prime_volume", false, -1,
-                      _L("This build uses the process Prime volume (Others > Prime tower) for every filament instead."));
         toggle_line("filament_prime_volume_nc", type1_tower && has_multiple_nozzle, -1,
                     _L("Select wipe tower Type 1 on a printer whose extruder holds more than one nozzle to use this setting."));
         for (auto el : {"filament_loading_speed_start", "filament_loading_speed",

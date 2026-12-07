@@ -1237,8 +1237,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     toggle_line("toolchange_cyclic_first_layer", use_cyclic_ordering, -1, cyclic_order_reason);
 
     toggle_line("prime_volume",have_prime_tower && (!purge_in_primetower || !bSEMM), -1, _L("Enable the prime tower and either disable purging in the prime tower or disable single extruder multimaterial mode."));
-    // Patched: both tower types read the process prime volume; the Type 1 tower uses it for every filament.
-    toggle_field("prime_volume", true);
+    // Orca: the Type 1 tower takes the prime volume of each filament instead.
+    toggle_field("prime_volume", supports_wipe_tower_2, -1, _L("The Type 1 prime tower takes the prime volume from each filament, on its Multimaterial page."));
     // Patched: only the Type 1 tower rams the leaving filament into the tower.
     toggle_line("prime_tower_ramming_length", have_prime_tower && !supports_wipe_tower_2 && !is_belt_printer, -1,
                 _L("Enable the prime tower with wipe tower Type 1 (all Bambu Lab printers) to use this setting."));
