@@ -17153,6 +17153,63 @@ void Plater::cut_horizontal(size_t obj_idx, size_t instance_idx, double z, Model
     apply_cut_object_to_model(obj_idx, new_objects);
 }
 
+// Orca-patch: PA Tower batch mode label plate — a flat base with raised seven-segment digits, one line per
+// string (first line toward the back of the bed), reading upright from the front of the printer.
+namespace {
+struct PaTowerLabelDims
+{
+    double digit_w = 4.5, digit_h = 7.5, stroke = 1.1, digit_gap = 1.5, line_gap = 2.5, pad = 1.0;
+    double base_h = 1.0, text_h = 0.6;
+};
+
+Vec2d pa_tower_label_size(const std::vector<std::string> &lines, const PaTowerLabelDims &d)
+{
+    size_t max_len = 0;
+    for (const std::string &l : lines)
+        max_len = std::max(max_len, l.size());
+    const double w = 2. * d.pad + max_len * d.digit_w + (max_len > 0 ? (max_len - 1) * d.digit_gap : 0.);
+    const double h = 2. * d.pad + lines.size() * d.digit_h + (lines.empty() ? 0. : (lines.size() - 1) * d.line_gap);
+    return {w, h};
+}
+
+// Base plate of `size` (at least pa_tower_label_size), text block centred on it. XY origin at the plate's
+// lower-left corner. Overlapping boxes are fine: slicing unions them (non-zero fill).
+indexed_triangle_set make_pa_tower_label(const std::vector<std::string> &lines, const PaTowerLabelDims &d, const Vec2d &size)
+{
+    // Bits 0..6 = segments a (top), b (upper right), c (lower right), d (bottom), e (lower left), f (upper left), g (middle).
+    static const unsigned char seg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+    const double         text_top = size.y() - (size.y() - (pa_tower_label_size(lines, d).y() - 2. * d.pad)) / 2.;
+    indexed_triangle_set its      = its_make_cube(size.x(), size.y(), d.base_h);
+    auto add_box = [&its, &d](double x, double y, double w, double h) {
+        indexed_triangle_set box = its_make_cube(w, h, d.text_h);
+        for (Vec3f &v : box.vertices)
+            v += Vec3f(float(x), float(y), float(d.base_h));
+        its_merge(its, box);
+    };
+    const double s = d.stroke, w = d.digit_w, h = d.digit_h;
+    for (size_t li = 0; li < lines.size(); ++li) {
+        const std::string &line   = lines[li];
+        const double       y0     = text_top - h - li * (h + d.line_gap);
+        const double       line_w = line.size() * w + (line.empty() ? 0. : (line.size() - 1) * d.digit_gap);
+        double             x0     = (size.x() - line_w) / 2.;
+        for (char ch : line) {
+            if (ch >= '0' && ch <= '9') {
+                const unsigned char m = seg[ch - '0'];
+                if (m & 0x01) add_box(x0, y0 + h - s, w, s);             // a
+                if (m & 0x02) add_box(x0 + w - s, y0 + h / 2, s, h / 2); // b
+                if (m & 0x04) add_box(x0 + w - s, y0, s, h / 2);         // c
+                if (m & 0x08) add_box(x0, y0, w, s);                     // d
+                if (m & 0x10) add_box(x0, y0, s, h / 2);                 // e
+                if (m & 0x20) add_box(x0, y0 + h / 2, s, h / 2);         // f
+                if (m & 0x40) add_box(x0, y0 + (h - s) / 2, w, s);       // g
+            }
+            x0 += w + d.digit_gap;
+        }
+    }
+    return its;
+}
+} // namespace
+
 void Plater::_calib_pa_tower(const Calib_Params& params) {
     if (!add_model(false, Slic3r::resources_dir() + "/calib/pressure_advance/tower_with_seam.drc"))
         return;
@@ -17195,7 +17252,135 @@ void Plater::_calib_pa_tower(const Calib_Params& params) {
 
     auto new_height = std::ceil((params.end - params.start) / params.step) + 1;
     auto obj_bb = model().objects[0]->bounding_box_exact();
-    if (new_height < obj_bb.size().z()) {
+
+    // Orca-patch: PA Tower batch mode. One tower per speed x acceleration, printed by layer, so every tower
+    // gets the same PA at a given height (GCode::interpolate_value_across_layers is per layer, not per object);
+    // each tower carries its own outer/inner wall speed + acceleration and a label plate on the bed inside it
+    // (raised digits read from above: speed on top, acceleration below). Columns = speeds (left to right), rows = accelerations
+    // (front to back), both in entered order.
+    auto pa_tower_batch = [&]() -> bool {
+        std::vector<double> speeds = params.speeds, accels = params.accelerations;
+        const bool has_speeds = !speeds.empty(), has_accels = !accels.empty();
+        if (!has_speeds) speeds.assign({0.});
+        if (!has_accels) accels.assign({0.});
+        const size_t cols = speeds.size(), rows = accels.size();
+
+        const PaTowerLabelDims label_dims;
+        auto num_str     = [](double v) { return std::to_string(std::lround(v)); };
+        auto label_lines = [&](double spd, double acc) {
+            std::vector<std::string> lines;
+            if (has_speeds) lines.emplace_back(num_str(spd));
+            if (has_accels) lines.emplace_back(num_str(acc));
+            return lines;
+        };
+        Vec2d label_max(0., 0.);
+        for (double spd : speeds)
+            for (double acc : accels)
+                label_max = label_max.cwiseMax(pa_tower_label_size(label_lines(spd, acc), label_dims));
+
+        // ear = brim_width set above. Stock tower footprint (tower_with_seam): front half a 90-degree corner, back
+        // half a rectangle whose rear corners sit at 34.75/35 of the half side. The label plate fills that rectangle;
+        // its edges sit `inset` inside the tower's outer surface, just into the two wall loops (~0.8 mm), so the
+        // plate's outer wall fuses to the tower's inner wall without the paths crossing.
+        const double       ear = 6., gap = 2., margin = 1., inset = 0.75, rear = 34.75 / 70.;
+        // Area every extruder reaches (multi-nozzle printers have strips only one nozzle reaches).
+        const BoundingBox  bed_scaled = get_extents(get_bed_shape(*printer_config, true));
+        const BoundingBoxf bed(unscaled(bed_scaled.min), unscaled(bed_scaled.max));
+        ModelObject       *tower    = model().objects[0];
+        const BoundingBoxf3 tower_bb = tower->instance_bounding_box(0);
+        double side = std::min({std::min(tower_bb.size().x(), tower_bb.size().y()),
+                                (bed.size().x() - 2. * margin - (cols - 1) * gap) / cols - 2. * ear,
+                                (bed.size().y() - 2. * margin - (rows - 1) * gap) / rows - 2. * ear});
+        side = std::floor(side * 2.) / 2.;
+        const double min_side = std::ceil(std::max({25., label_max.x() + 2. * inset, (label_max.y() + 2. * inset) / rear}));
+        if (side < min_side) {
+            MessageDialog dlg(nullptr,
+                              format_wxstr(_L("%1% speeds x %2% accelerations do not fit on one plate as PA towers (each tower needs at least %3% mm). "
+                                              "Printing a single tower; enter fewer values."),
+                                           cols, rows, min_side),
+                              wxEmptyString, wxICON_WARNING | wxOK);
+            dlg.ShowModal();
+            return false;
+        }
+
+        print_config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
+        // Towers and labels stand on the bed: no raft or support carried over from the process preset.
+        print_config.set_key_value("raft_layers", new ConfigOptionInt(0));
+        print_config.set_key_value("enable_support", new ConfigOptionBool(false));
+        wxGetApp().get_tab(Preset::TYPE_PRINT)->update_dirty();
+        wxGetApp().get_tab(Preset::TYPE_PRINT)->reload_config();
+        // Shrink XY to fit the grid; Z to the PA range (same height the single tower gets from the cut).
+        tower->scale(side / tower_bb.size().x(), side / tower_bb.size().y(),
+                     new_height < tower_bb.size().z() ? new_height / tower_bb.size().z() : 1.);
+
+        const double cell_w = side + 2. * ear, cell_h = side + 2. * ear;
+        const double grid_w = cols * cell_w + (cols - 1) * gap, grid_h = rows * cell_h + (rows - 1) * gap;
+        const Vec2d  grid_min(bed.center().x() - grid_w / 2., bed.center().y() - grid_h / 2.);
+        const Vec3d  plate_origin = get_partplate_list().get_plate(0)->get_origin();
+        auto place = [this, &plate_origin](ModelObject *obj, const Vec2d &center) {
+            // add_to_plate moves an instance that is on no plate yet to the plate centre, so add it before placing.
+            const auto obj_it = std::find(model().objects.begin(), model().objects.end(), obj);
+            get_partplate_list().add_to_plate(int(std::distance(model().objects.begin(), obj_it)), 0, 0);
+            ModelInstance      *inst = obj->instances[0];
+            const BoundingBoxf3 bb   = obj->instance_bounding_box(0);
+            inst->set_offset(inst->get_offset() +
+                             Vec3d(plate_origin.x() + center.x() - bb.center().x(), plate_origin.y() + center.y() - bb.center().y(), 0.));
+            obj->invalidate_bounding_box();
+            obj->ensure_on_bed();
+        };
+
+        for (size_t i = 0; i < cols * rows; ++i) {
+            const size_t col = i % cols, row = i / cols;
+            const double spd = speeds[col], acc = accels[row];
+            const std::string tag = (has_speeds ? num_str(spd) : std::string("preset")) + "_" + (has_accels ? num_str(acc) : std::string("preset"));
+
+            ModelObject *obj = i == 0 ? tower : model().add_object(*tower);
+            obj->name        = "pa_tower_" + tag;
+            if (has_speeds) {
+                obj->config.set_key_value("outer_wall_speed", new ConfigOptionFloatsNullable(1, spd));
+                obj->config.set_key_value("inner_wall_speed", new ConfigOptionFloatsNullable(1, spd));
+            }
+            if (has_accels) {
+                obj->config.set_key_value("outer_wall_acceleration", new ConfigOptionFloatsNullable(1, acc));
+                obj->config.set_key_value("inner_wall_acceleration", new ConfigOptionFloatsNullable(1, acc));
+            }
+            const Vec2d center(grid_min.x() + ear + side / 2. + col * (cell_w + gap), grid_min.y() + ear + side / 2. + row * (cell_h + gap));
+            place(obj, center);
+
+            const Vec2d  plate(side - 2. * inset, side * rear - 2. * inset);
+            ModelObject *label = model().add_object();
+            label->name        = "pa_tower_label_" + tag;
+            label->add_volume(TriangleMesh(make_pa_tower_label(label_lines(spd, acc), label_dims, plate)));
+            label->add_instance();
+            if (const ConfigOption *ext = tower->config.option("extruder"); ext != nullptr)
+                label->config.set_key_value("extruder", ext->clone());
+            label->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btNoBrim));
+            // The tower sets the global wall speeds to the filament's max volumetric speed; keep the small digits slow.
+            label->config.set_key_value("outer_wall_speed", new ConfigOptionFloatsNullable(1, 60.));
+            label->config.set_key_value("inner_wall_speed", new ConfigOptionFloatsNullable(1, 60.));
+            place(label, Vec2d(center.x(), center.y() + inset + plate.y() / 2.));
+        }
+
+        std::vector<size_t> obj_idxs;
+        for (size_t idx = 0; idx < model().objects.size(); ++idx) {
+            if (idx == 0)
+                sidebar().obj_list()->update_name_for_items();
+            else
+                sidebar().obj_list()->add_object_to_list(idx);
+            obj_idxs.emplace_back(idx);
+        }
+        changed_objects(obj_idxs);
+        return true;
+    };
+
+    bool batch_done = false;
+    if (!params.speeds.empty() || !params.accelerations.empty()) {
+        double belt_angle = 0.;
+        Vec3d  belt_axis  = Vec3d::UnitX();
+        if (!belt_calib_rotation_params(belt_angle, belt_axis))
+            batch_done = pa_tower_batch();
+    }
+    if (!batch_done && new_height < obj_bb.size().z()) {
         cut_horizontal(0, 0, new_height, ModelObjectCutAttribute::KeepLower);
     }
 

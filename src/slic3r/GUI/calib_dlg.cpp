@@ -318,8 +318,9 @@ void PA_Calibration_Dlg::reset_params() {
             m_tiPAStep->GetTextCtrl()->SetValue(wxString::FromDouble(0.002));
             m_cbPrintNum->SetValue(false);
             m_cbPrintNum->Enable(false);
-            m_tiBMAccels->Enable(false);
-            m_tiBMSpeeds->Enable(false);
+            // Orca-patch: PA Tower batch mode (one labelled tower per speed x acceleration); belt printers keep one tower.
+            m_tiBMAccels->Enable(!is_belt_printer_selected());
+            m_tiBMSpeeds->Enable(!is_belt_printer_selected());
             break;
     }
 
@@ -367,6 +368,11 @@ void PA_Calibration_Dlg::on_start(wxCommandEvent& event) {
     m_params.print_numbers = m_cbPrintNum->GetValue();
     ParseStringValues(m_tiBMAccels->GetTextCtrl()->GetValue().ToStdString(), m_params.accelerations);
     ParseStringValues(m_tiBMSpeeds->GetTextCtrl()->GetValue().ToStdString(), m_params.speeds);
+    // Orca-patch: lists are only used by PA Pattern and (non-belt) PA Tower.
+    if (m_params.mode == CalibMode::Calib_PA_Line || (m_params.mode == CalibMode::Calib_PA_Tower && is_belt_printer_selected())) {
+        m_params.accelerations.clear();
+        m_params.speeds.clear();
+    }
 
     if (!m_params.accelerations.empty() && !m_params.speeds.empty()) {
         // Guard against swapped inputs by ensuring acceleration magnitudes exceed speeds.
