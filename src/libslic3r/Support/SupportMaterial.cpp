@@ -471,6 +471,67 @@ static void drop_bottom_contacts_without_support_above(
         });
 }
 
+// An interface layer island with nothing above it holds nothing up: no support layer within reach on the layer directly
+// above, and no overhang of the object there. Case: a column narrower than support_base_min_width is dropped from the
+// base, but the bottom interface layers at its foot were carved out of the base before that trim and stay, pads of
+// interface filament on the top surface the column would have landed on (2026-12-08, Body6: Normal support expansion
+// carries the support of side holes 1 mm out of the hole ends into an open bore; 3 pads on 3 layers on the floor 40
+// layers below, nothing between). Top down, so a stack of such layers goes as a whole; the bottom contact under it is
+// then taken by drop_bottom_contacts_without_support_above(). Whole islands only: an island with anything above it is
+// left as it is (expansion lips past a top contact, grid outlines).
+static void drop_interface_islands_without_support_above(
+    const PrintObject &object, const SupportParameters &support_params, SupportGeneratorLayersPtr &interface_layers,
+    std::initializer_list<const SupportGeneratorLayersPtr*> layers_above)
+{
+    const coordf_t width = std::max(support_params.support_material_flow.width(), support_params.support_material_interface_flow.width());
+    const coordf_t reach = std::abs(support_params.gap_xy - support_params.gap_xy_interface) + 1.5 * width;
+    SupportGeneratorLayersPtr top_down;
+    for (SupportGeneratorLayer *layer : interface_layers)
+        if (layer != nullptr && ! layer->polygons.empty())
+            top_down.emplace_back(layer);
+    std::sort(top_down.begin(), top_down.end(), [](const SupportGeneratorLayer *l, const SupportGeneratorLayer *r) { return l->print_z > r->print_z; });
+    for (SupportGeneratorLayer *layer : top_down) {
+        BoundingBox bbox = get_extents(layer->polygons);
+        bbox.offset(scale_(reach + width));
+        auto directly_above = [layer](const SupportGeneratorLayer *other) {
+            return other != nullptr && other != layer && ! other->polygons.empty() &&
+                   other->bottom_z < layer->print_z + EPSILON && other->print_z > layer->print_z + EPSILON;
+        };
+        Polygons above;
+        // Interface layers above this one were processed already.
+        for (const SupportGeneratorLayer *other : interface_layers)
+            if (directly_above(other))
+                polygons_append(above, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, bbox));
+        for (const SupportGeneratorLayersPtr *layers : layers_above)
+            for (const SupportGeneratorLayer *other : *layers)
+                if (directly_above(other))
+                    polygons_append(above, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, bbox));
+        // The object resting on this layer counts as well; slivers of sloped walls narrower than a width are no overhang.
+        if (const Layer *object_layer = object.get_layer_at_printz(layer->print_z, EPSILON); object_layer != nullptr)
+            if (const Layer *upper = object_layer->upper_layer; upper != nullptr)
+                polygons_append(above, opening(diff(
+                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(upper->lslices), bbox),
+                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(object_layer->lslices), bbox)),
+                    float(0.5 * scale_(width))));
+        if (above.empty()) {
+            layer->polygons.clear();
+            continue;
+        }
+        above = expand(union_(above), float(scale_(reach)));
+        Polygons kept;
+        bool     dropped = false;
+        for (const ExPolygon &island : union_ex(layer->polygons)) {
+            Polygons island_polygons = to_polygons(island);
+            if (intersection(island_polygons, above).empty())
+                dropped = true;
+            else
+                polygons_append(kept, std::move(island_polygons));
+        }
+        if (dropped)
+            layer->polygons = std::move(kept);
+    }
+}
+
 void PrintObjectSupportMaterial::generate(PrintObject &object)
 {
     BOOST_LOG_TRIVIAL(info) << "Support generator - Start";
@@ -602,7 +663,9 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
         this->taper_interface_layers_xy_gap(object, top_contacts, bottom_contacts, intermediate_layers, base_interface_layers, interface_layers);
     }
 
-    BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping bottom contacts with no support above";
+    BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping interface islands and bottom contacts with no support above";
+    drop_interface_islands_without_support_above(object, m_support_params, interface_layers,
+        { &intermediate_layers, &base_interface_layers, &top_contacts });
     drop_bottom_contacts_without_support_above(object, m_support_params, bottom_contacts,
         { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts });
 
@@ -1555,7 +1618,7 @@ static inline ExPolygons detect_overhangs(
     thresh_angle = std::min(thresh_angle, 89.); // BBS should be smaller than 90
     const double threshold_rad = Geometry::deg2rad(thresh_angle);
     const bool bridge_no_support = object_config.bridge_no_support.value;
-    const coordf_t xy_expansion = scale_(object_config.support_expansion.value);
+    // Orca patch: Normal support expansion (support_expansion) is no longer added here, see top_contact_layers().
     // Build plate tilt: compute per-layer XY shift for tilted gravity direction
     const Vec2d  tilt_slope = build_plate_tilt_slope(print_config);
     const bool   has_tilt   = tilt_slope.cwiseAbs().maxCoeff() > EPSILON;
@@ -1689,8 +1752,6 @@ static inline ExPolygons detect_overhangs(
             if (diff_polygons.empty() || offset(diff_polygons, -0.1 * fw).empty())
                 continue;
 
-            if (xy_expansion != 0) { diff_polygons = expand(diff_polygons, xy_expansion, SUPPORT_SURFACES_OFFSET_PARAMETERS); }
-
             polygons_append(overhang_polygons, diff_polygons);
         } // for each layer.region
     }
@@ -1823,7 +1884,7 @@ static inline std::tuple<Polygons, Polygons, double> detect_contacts(
         } // for each layer.region
 
         // Orca patch (support_top_contact_expansion): overhang_polygons already carry Normal support expansion
-        // (detect_overhangs), but the loop above clips them to this layer's own regions, so the expansion survives only
+        // (top_contact_layers), but the loop above clips them to this layer's own regions, so the expansion survives only
         // in the layers below (projected from overhang_polygons). Keep it on the top contact as well: the whole
         // expanded overhang minus the lower layer, same trim as above.
         if (object_config.support_top_contact_expansion.value && object_config.support_expansion.value > 0 && !contact_polygons.empty()) {
@@ -2309,6 +2370,9 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
     contact_out.assign(num_layers * 2, nullptr);
 
     std::vector<ExPolygons> overhangs_per_layers(num_layers);
+    // Orca patch: how many of a layer's overhangs detect_overhangs() returned. Normal support expansion is added to
+    // these only, below, not to the sharp tail extensions appended after them (never expanded).
+    std::vector<size_t>     num_detected_overhangs(num_layers, 0);
     size_t layer_id_start = this->has_raft() ? 0 : 1;
      // main part of overhang detection can be parallel
     tbb::parallel_for(tbb::blocked_range<size_t>(layer_id_start, num_layers),
@@ -2322,6 +2386,7 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
                     , iRun
 #endif // SLIC3R_DEBUG
                 );
+                num_detected_overhangs[layer_id] = overhangs_per_layers[layer_id].size();
 
                 if (object.print()->canceled())
                     break;
@@ -2494,6 +2559,29 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
             }
         }
     }
+
+    // Orca patch: Normal support expansion, moved here from detect_overhangs(). Added there, every overhang was at
+    // least two expansions wide by the time "Remove small overhangs" measured it above, so with an expansion that
+    // filter removed nothing: each sliver of an overhang (sharp vertical edges, thin wall tips, XY compensation steps)
+    // became a blob of support two expansions across, holding nothing up (2026-12-08, Body6, expansion 1 mm: pads and
+    // specks of interface filament in an open bore on 22 layers). Small overhangs are measured as detected; what is
+    // left gets the expansion. The first object layer on a raft (layer 0) never had it.
+    if (const float xy_expansion = float(scale_(m_object_config->support_expansion.value)); xy_expansion != 0)
+        for (size_t layer_id = std::max<size_t>(layer_id_start, 1); layer_id < num_layers; ++ layer_id) {
+            ExPolygons  &overhangs  = overhangs_per_layers[layer_id];
+            const size_t num_detected = std::min(num_detected_overhangs[layer_id], overhangs.size());
+            if (num_detected == 0)
+                continue;
+            Polygons detected;
+            for (size_t i = 0; i < num_detected; ++ i)
+                if (! overhangs[i].contour.points.empty())
+                    polygons_append(detected, to_polygons(overhangs[i]));
+            ExPolygons expanded;
+            if (! detected.empty())
+                expanded = union_ex(expand(detected, xy_expansion, SUPPORT_SURFACES_OFFSET_PARAMETERS));
+            expanded.insert(expanded.end(), std::make_move_iterator(overhangs.begin() + num_detected), std::make_move_iterator(overhangs.end()));
+            overhangs = std::move(expanded);
+        }
 
     if (object.print()->canceled())
         return SupportGeneratorLayersPtr();
