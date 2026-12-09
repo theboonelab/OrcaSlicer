@@ -3698,7 +3698,14 @@ void PrintObjectSupportMaterial::taper_interface_layers_xy_gap(
                 std::map<double, Polygons> footprints;
                 if (n_top > 1)
                     for (const SupportGeneratorLayer *contact : top_contacts)
-                        if (contact->bottom_z > layer->print_z - EPSILON) {
+                        if (std::abs(contact->print_z - layer->print_z) < EPSILON) {
+                            // A top contact at this very height: this layer is also the contact for the object above it
+                            // (a sloped overhang makes one on every layer, as wide as the outward step, often narrower
+                            // than one interface line, so it prints nothing on its own). Interface next to it keeps
+                            // the interface gap (k = 0), so it merges with that contact and reaches the wall.
+                            polygons_append(footprints[0.],
+                                snug && contact->overhang_polygons ? *contact->overhang_polygons : contact->polygons);
+                        } else if (contact->bottom_z > layer->print_z - EPSILON) {
                             size_t k = 1 + layers_in(layer->print_z, contact->bottom_z);
                             if (k < n_top)
                                 polygons_append(footprints[double(k) / double(n_top)],
@@ -3711,7 +3718,8 @@ void PrintObjectSupportMaterial::taper_interface_layers_xy_gap(
                             if (k < n_bottom)
                                 polygons_append(footprints[double(k) / double(n_bottom)], contact->polygons);
                         }
-                if (footprints.empty())
+                // Nothing to taper: no footprint, or only contacts at this layer's own height.
+                if (footprints.empty() || footprints.rbegin()->first < EPSILON)
                     continue;
                 untapered[idx_layer] = layer->polygons;
 
