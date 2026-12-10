@@ -73,6 +73,20 @@ private:
 
 
 
+	// Gap left next to a sharp tail (an island too small to stand on its own, e.g. with a raft every first-layer island
+	// at most 6 mm wide in X or Y, and the layers above it while they stay that narrow) that overlaps the layer in Z.
+	enum class SharpTailGap {
+	    Stock,   // the fixed sharp_tail_xy_gap (0.2 mm), whatever gap_xy is
+	    AtLeast, // max(gap_xy, sharp_tail_xy_gap)
+	    Gap,     // gap_xy, like next to any other island
+	};
+	// Gap at sharp tails for the trims at the interface gap (contacts, interface layers, the base before it is trimmed to
+	// its own gap): with an interface gap smaller than the base gap, the interface keeps its own gap there too, and the
+	// base is trimmed to max(base gap, 0.2 mm) afterwards. Otherwise stock.
+	SharpTailGap interface_sharp_tail_gap() const {
+	    return m_support_params.gap_xy_interface + EPSILON < m_support_params.gap_xy ? SharpTailGap::Gap : SharpTailGap::Stock;
+	}
+
 	// Trim support layers by an object to leave a defined gap between
 	// the support volume and the object.
 	void trim_support_layers_by_object(
@@ -83,8 +97,7 @@ private:
 	    const coordf_t       gap_xy,
 	    // > 0: after trimming, drop pieces narrower than this that lie within this distance of the trimmed band.
 	    const coordf_t       min_width_near_object = 0.,
-	    // true: sharp tails overlapping the layer in Z keep gap_xy too (stock: the fixed sharp_tail_xy_gap, 0.2 mm).
-	    const bool           gap_at_sharp_tails = false) const;
+	    const SharpTailGap   sharp_tail_gap = SharpTailGap::Stock) const;
 
 	// Object outline (object layers overlapping the support layer in Z, plus the extra Z gaps) offset by gap_xy_scaled.
 	// idx_object_layer_overlapping: search start, size_t(-1) = binary search; left at the first overlapping object layer.
@@ -95,7 +108,7 @@ private:
 	    const coordf_t                gap_extra_below,
 	    const float                   gap_xy_scaled,
 	    size_t                       &idx_object_layer_overlapping,
-	    const bool                    gap_at_sharp_tails = false) const;
+	    const SharpTailGap            sharp_tail_gap = SharpTailGap::Stock) const;
 
 	// Separate interface / base XY gaps: step the gap of the interface layers between a contact and the base.
 	// The layer k layers away from its contact (contact = 0) keeps

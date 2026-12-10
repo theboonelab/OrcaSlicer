@@ -603,7 +603,8 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     SupportGeneratorLayersPtr intermediate_layers = this->raft_and_intermediate_support_layers(
         object, bottom_contacts, top_contacts, layer_storage);
 
-    this->trim_support_layers_by_object(object, top_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_interface);
+    this->trim_support_layers_by_object(object, top_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_interface,
+        0., this->interface_sharp_tail_gap());
     trim_support_layers_by_belt_floor(m_slicing_params, *m_print_config, object, top_contacts);
 
 #ifdef SLIC3R_DEBUG
@@ -648,15 +649,15 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
             BOOST_LOG_TRIVIAL(info) << "Support generator - Trimming base by the base XY gap";
             // Base and base interface (printed with the base filament) keep the base gap. Base fill lines end half a
             // spacing inside the region but are a full width wide: trim by the difference as well, so the edge of the
-            // extrusion keeps the gap. Sharp tails keep the base gap too (stock trims 0.2 mm from them, any gap).
+            // extrusion keeps the gap. Sharp tails keep the base gap too, at least stock's 0.2 mm.
             const coordf_t edge_extra = std::max(0., 0.5 * (m_support_params.support_material_flow.width() -
                 std::min(m_support_params.support_material_flow.spacing(), m_support_params.support_material_interface_flow.spacing())));
             this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support,
-                m_support_params.gap_xy + edge_extra, m_support_params.base_min_width, true);
+                m_support_params.gap_xy + edge_extra, m_support_params.base_min_width, SharpTailGap::AtLeast);
             // The base interface is a dense rectilinear fill with no sheath: its line ends reach the region outline
             // (FillRectilinear's infill overlap, measured up to 0.17 mm past the half-spacing inset), so trim by half a full width.
             this->trim_support_layers_by_object(object, base_interface_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support,
-                m_support_params.gap_xy + 0.5 * m_support_params.support_material_flow.width(), m_support_params.base_min_width, true);
+                m_support_params.gap_xy + 0.5 * m_support_params.support_material_flow.width(), m_support_params.base_min_width, SharpTailGap::AtLeast);
         }
         // Interface layers between a contact (interface gap) and the base (base gap) step evenly from one gap to the other.
         BOOST_LOG_TRIVIAL(info) << "Support generator - Tapering the interface XY gap";
@@ -3103,7 +3104,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_and_
     } // over all layers downwards
 
     std::reverse(bottom_contacts.begin(), bottom_contacts.end());
-    trim_support_layers_by_object(object, bottom_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_interface);
+    trim_support_layers_by_object(object, bottom_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_interface,
+        0., this->interface_sharp_tail_gap());
     trim_support_layers_by_belt_floor(m_slicing_params, *m_print_config, object, bottom_contacts);
     return bottom_contacts;
 }
@@ -3479,7 +3481,8 @@ void PrintObjectSupportMaterial::generate_base_layers(
 
     // Trim to the smaller of the base / interface gaps: the interfaces are carved out of these layers later.
     // generate() trims the base further once the interfaces are known, if its gap is the larger one.
-    this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_min());
+    this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy_min(),
+        0., this->interface_sharp_tail_gap());
     trim_support_layers_by_belt_floor(m_slicing_params, *m_print_config, object, intermediate_layers);
 }
 
@@ -3514,7 +3517,7 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
     const coordf_t       gap_extra_below,
     const coordf_t       gap_xy,
     const coordf_t       min_width_near_object,
-    const bool           gap_at_sharp_tails) const
+    const SharpTailGap   sharp_tail_gap) const
 {
     const float gap_xy_scaled = float(scale_(gap_xy));
     const float min_width_scaled = float(scale_(min_width_near_object));
@@ -3534,14 +3537,14 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
     BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::trim_support_layers_by_object() in parallel - start";
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, nonempty_layers.size()),
-        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled, min_width_scaled, gap_at_sharp_tails](const tbb::blocked_range<size_t>& range) {
+        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled, min_width_scaled, sharp_tail_gap](const tbb::blocked_range<size_t>& range) {
             size_t idx_object_layer_overlapping = size_t(-1);
             for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
                 SupportGeneratorLayer &support_layer = *nonempty_layers[idx_layer];
                 // BOOST_LOG_TRIVIAL(trace) << "Support generator - trim_support_layers_by_object - trimmming non-empty layer " << idx_layer << " of " << nonempty_layers.size();
                 assert(! support_layer.polygons.empty() && support_layer.print_z >= m_slicing_params.raft_contact_top_z + EPSILON);
                 Polygons polygons_trimming = this->object_trimming_polygons(
-                    object, support_layer, gap_extra_above, gap_extra_below, gap_xy_scaled, idx_object_layer_overlapping, gap_at_sharp_tails);
+                    object, support_layer, gap_extra_above, gap_extra_below, gap_xy_scaled, idx_object_layer_overlapping, sharp_tail_gap);
 
                 // $layer->slices contains the full shape of layer, thus including
                 // perimeter's width. $support contains the full shape of support
@@ -3591,7 +3594,7 @@ Polygons PrintObjectSupportMaterial::object_trimming_polygons(
     const coordf_t                gap_extra_below,
     const float                   gap_xy_scaled,
     size_t                       &idx_object_layer_overlapping,
-    const bool                    gap_at_sharp_tails) const
+    const SharpTailGap            sharp_tail_gap) const
 {
     // Find the overlapping object layers including the extra above / below gap.
     coordf_t z_threshold = support_layer.bottom_print_z() - gap_extra_below + EPSILON;
@@ -3610,7 +3613,8 @@ Polygons PrintObjectSupportMaterial::object_trimming_polygons(
         for (const ExPolygon& expoly : object_layer.lslices) {
             // BBS
             bool is_sharptail = !intersection_ex({ expoly }, object_layer.sharp_tails).empty();
-            coordf_t trimming_offset = is_sharptail && is_overlap && gap_at_sharp_tails ? std::max<coordf_t>(gap_xy_scaled, scale_(sharp_tail_xy_gap)) :
+            coordf_t trimming_offset = is_sharptail && is_overlap && sharp_tail_gap == SharpTailGap::AtLeast ? std::max<coordf_t>(gap_xy_scaled, scale_(sharp_tail_xy_gap)) :
+                                       is_sharptail && is_overlap && sharp_tail_gap == SharpTailGap::Gap ? gap_xy_scaled :
                                        is_sharptail ? scale_(sharp_tail_xy_gap) :
                                        is_overlap ? gap_xy_scaled :
                                        scale_(no_overlap_xy_gap);
@@ -3670,6 +3674,7 @@ void PrintObjectSupportMaterial::taper_interface_layers_xy_gap(
     const double min_density = std::max(0.05, std::min(m_support_params.top_interface_density, m_support_params.bottom_interface_density));
     const float  own_margin  = float(flow.scaled_spacing() * (2. * 1.5 + 1. / min_density)) + float(SCALED_EPSILON);
     const bool   snug        = m_support_params.support_style == smsSnug;
+    const SharpTailGap sharp_tail_gap = this->interface_sharp_tail_gap();
 
     std::vector<coordf_t> intermediate_z;
     intermediate_z.reserve(intermediate_layers.size());
@@ -3729,7 +3734,8 @@ void PrintObjectSupportMaterial::taper_interface_layers_xy_gap(
                     if (polygons.empty() || gap < gap_done + EPSILON)
                         return std::move(polygons);
                     return diff(polygons, this->object_trimming_polygons(object, *layer,
-                        m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, float(scale_(gap + edge_extra)), idx_object_layer));
+                        m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, float(scale_(gap + edge_extra)), idx_object_layer,
+                        sharp_tail_gap));
                 };
                 // Each region takes the gap of the nearest contact it was projected from; what no footprint covers takes
                 // the gap of the farthest one.
@@ -3780,7 +3786,7 @@ void PrintObjectSupportMaterial::taper_interface_layers_xy_gap(
         // object out at the interface gap.
         size_t   idx_object_layer = size_t(-1);
         Polygons outline = diff(untapered[idx_layer], this->object_trimming_polygons(object, *layer,
-            m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, float(scale_(gap_interface)), idx_object_layer));
+            m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, float(scale_(gap_interface)), idx_object_layer, sharp_tail_gap));
         Polygons restore = diff(outline, offset(opening(union_(below), rest_open), rest_reach));
         if (! restored_below.empty())
             polygons_append(restore, intersection(outline, offset(restored_below, float(flow.scaled_width()))));
