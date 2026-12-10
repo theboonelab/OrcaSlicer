@@ -630,6 +630,9 @@ protected:
 
 
             std::vector<Region> by_region;                                    // all extrusions for this island, grouped by regions
+            // Patched (support_contact_infill_first): the island rests partly on the support interface, so its fill
+            // prints before its walls.
+            bool                support_contact_infill_first { false };
 
             // Fills in by_region_per_copy_cache and returns its reference.
             const std::vector<Region>& by_region_per_copy(std::vector<Region> &by_region_per_copy_cache, unsigned int copy, unsigned int extruder, bool wiping_entities = false) const;
@@ -913,6 +916,8 @@ protected:
     std::set<unsigned int>              m_raft_contact_boosted;
     // Offset for this filament on the current layer; 0 off a raft contact layer or when the filament has none.
     int                                 raft_contact_temp_offset(int filament_id) const;
+    // Patched (support_contact_infill_first): the island being exported prints its fill before its walls.
+    bool                                m_support_contact_infill_first { false };
     // Index of a last object copy extruded.
     std::pair<const PrintObject*, Point> m_last_obj_copy;
 

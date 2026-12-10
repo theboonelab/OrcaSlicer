@@ -1859,6 +1859,10 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "spiral_starting_flow_ratio"
             || opt_key == "spiral_finishing_flow_ratio"
             || opt_key == "support_contact_rectilinear"
+            || opt_key == "support_contact_speed"
+            || opt_key == "support_contact_flow_ratio"
+            || opt_key == "support_contact_initial_line_width"
+            || opt_key == "support_contact_infill_first"
             || opt_key == "raft_contact_bottom_flow"
             || opt_key == "raft_contact_infill_first") {
             invalidated |= m_print->invalidate_step(psGCodeExport);

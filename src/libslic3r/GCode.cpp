@@ -6698,14 +6698,32 @@ DynamicConfig GCode::timelapse_gcode_config(const Print &print, coordf_t print_z
 // Patched (support_contact_rectilinear): the part of an object layer that rests directly on the support interface or the
 // raft (a support layer printed at this layer's bottom_z, i.e. Top Z distance 0) prints as rectilinear zigzag bottom fill
 // only. Walls, gap fill and other fill over that area are cut out here at G-code export; the slicing results stay as they are.
+// Patched (support_contact_speed, _flow_ratio, _initial_line_width, _infill_first): on the same area, except on the first
+// object layer on a raft (left to the raft contact settings), the object's lines get their own speed and flow ratio, the
+// fill inside the walls becomes a zigzag at the Initial layer line width and the island prints its fill first.
 namespace support_contact {
+
+// Any of the support contact settings other than support_contact_rectilinear is set.
+static bool settings_active(const PrintObjectConfig &config)
+{
+    return config.support_contact_speed.value > 0. || config.support_contact_flow_ratio.value > 0. ||
+        config.support_contact_initial_line_width.value || config.support_contact_infill_first.value;
+}
+
+// The object's first layer on a raft, which takes the raft contact settings.
+static bool raft_contact_layer(const Layer &layer)
+{
+    const size_t raft_layers = layer.object()->slicing_parameters().raft_layers();
+    return raft_layers > 0 && layer.id() == raft_layers;
+}
 
 // Area of the object layer resting on the interface lines (on a raft layer: any line) of the support layer directly below,
 // minus the part over the object layer below.
 static ExPolygons layer_area(const Layer &layer)
 {
     const PrintObject &object = *layer.object();
-    if (! object.config().support_contact_rectilinear.value)
+    if (! object.config().support_contact_rectilinear.value &&
+        (! settings_active(object.config()) || raft_contact_layer(layer)))
         return {};
     const SupportLayer *support_layer = object.get_support_layer_at_printz(layer.bottom_z(), EPSILON);
     if (support_layer == nullptr || support_layer->support_fills.entities.empty())
@@ -6773,11 +6791,11 @@ static void clip_outside(const ExtrusionEntity &ee, const ExPolygons &area, Extr
 }
 
 // Rectilinear zigzag bottom fill of area (one collection per ExPolygon), at the angle Orca gives this layer's bottom surface.
-static std::vector<std::unique_ptr<ExtrusionEntityCollection>> rectilinear_fill(const Layer &layer, const LayerRegion &layerm, const ExPolygons &area)
+static std::vector<std::unique_ptr<ExtrusionEntityCollection>> rectilinear_fill(const Layer &layer, const LayerRegion &layerm, const ExPolygons &area,
+                                                                                const Flow &flow)
 {
     const PrintRegionConfig &config = layerm.region().config();
     const PrintObject       &object = *layer.object();
-    const Flow               flow   = layerm.flow(frSolidInfill);
     std::unique_ptr<Fill>    fill(Fill::new_from_type(ipRectilinear));
     fill->set_bounding_box(object.bounding_box());
     fill->layer_id = layer.id();
@@ -6820,6 +6838,189 @@ static std::vector<std::unique_ptr<ExtrusionEntityCollection>> rectilinear_fill(
             out.emplace_back(static_cast<ExtrusionEntityCollection *>(entity));
     }
     return out;
+}
+
+// Boundary of the contact area, to split object lines where they cross it.
+struct Boundary
+{
+    explicit Boundary(const ExPolygons &area) : area(area), bbox(get_extents(area)), lines(to_lines(area)) {}
+
+    bool inside(const Point &point) const
+    {
+        if (const int outside = lines.outside(point); outside != 0)
+            return outside < 0;
+        // Undecided by the ray test.
+        return std::any_of(area.begin(), area.end(), [&point](const ExPolygon &expolygon) { return expolygon.contains(point); });
+    }
+
+    const ExPolygons                   &area;
+    BoundingBox                         bbox;
+    AABBTreeLines::LinesDistancer<Line> lines;
+};
+
+// The points of polyline with its fitted arcs walked as chords at most 0.0125 mm off the arc.
+static Points3 arc_free_points(const Polyline3 &polyline)
+{
+    if (polyline.fitting_result.empty())
+        return polyline.points;
+    const double tolerance = scale_(0.0125);
+    Points3      out{ polyline.points.front() };
+    for (const PathFittingData &data : polyline.fitting_result) {
+        if (data.end_point_index >= polyline.points.size())
+            break;
+        const Point3 &end = polyline.points[data.end_point_index];
+        if (data.path_type == EMovePathType::Arc_move_cw || data.path_type == EMovePathType::Arc_move_ccw) {
+            const ArcSegment &arc   = data.arc_data;
+            const Point3     &start = polyline.points[data.start_point_index];
+            const double      step  = arc.radius > tolerance ? 2. * std::acos(1. - tolerance / arc.radius) : M_PI;
+            const int         n     = std::max(1, int(std::ceil(std::abs(arc.angle_radians) / step)));
+            for (int k = 1; k < n; ++ k)
+                out.emplace_back(arc.start_point.rotated(arc.angle_radians * k / n, arc.center),
+                                 coord_t(std::round(start.z() + double(end.z() - start.z()) * k / n)));
+            out.push_back(end);
+        } else
+            for (size_t i = data.start_point_index + 1; i <= data.end_point_index; ++ i)
+                out.push_back(polyline.points[i]);
+    }
+    if (out.back() != polyline.points.back())
+        out.push_back(polyline.points.back());
+    return out;
+}
+
+// Appends path to out, split where it crosses the contact boundary into pieces in print order; the pieces inside are marked
+// support_contact. A path that stays on one side is appended whole, its arc fitting kept; pieces shorter than 0.05 mm join
+// a neighbour. Ironing, travel-only and Z contoured paths are never on the contact.
+static void split_path(const ExtrusionPath &path, const Boundary &boundary, ExtrusionPaths &out)
+{
+    if (path.role() == erIroning || path.is_force_no_extrusion() || path.z_contoured || path.polyline.size() < 2) {
+        out.push_back(path);
+        return;
+    }
+    const Points3 points = arc_free_points(path.polyline);
+    BoundingBox   bbox;
+    for (const Point3 &point : points)
+        bbox.merge(point.to_point());
+    if (! bbox.overlap(boundary.bbox)) {
+        out.push_back(path);
+        return;
+    }
+
+    struct Piece
+    {
+        Points3 points;
+        double  length;
+        bool    inside;
+    };
+    std::vector<Piece> pieces;
+    Points3            current{ points.front() };
+    // Each piece lies on one side of the boundary: judge it by the middle of its longest line.
+    auto close_piece = [&boundary, &pieces, &current]() {
+        double length = 0., longest = -1.;
+        Point  middle = current.front().to_point();
+        for (size_t i = 1; i < current.size(); ++ i) {
+            const Point  a = current[i - 1].to_point(), b = current[i].to_point();
+            const double l = (b - a).cast<double>().norm();
+            length += l;
+            if (l > longest) {
+                longest = l;
+                middle  = Point((a + b) / 2);
+            }
+        }
+        pieces.push_back({ std::move(current), length, boundary.inside(middle) });
+        current = { pieces.back().points.back() };
+    };
+    for (size_t i = 1; i < points.size(); ++ i) {
+        const Point3 &a = points[i - 1];
+        const Point3 &b = points[i];
+        const Line    line(a.to_point(), b.to_point());
+        const double  line_length = (line.b - line.a).cast<double>().norm();
+        bool          cut_at_b    = false;
+        if (line_length > 0.)
+            for (const auto &hit : boundary.lines.intersections_with_line<true>(line)) {
+                const Point cut(hit.first);
+                if (cut == line.b)
+                    cut_at_b = true;
+                else if (cut != current.back().to_point()) {
+                    const double t = std::clamp((cut - line.a).cast<double>().norm() / line_length, 0., 1.);
+                    current.emplace_back(cut, coord_t(std::round(a.z() + double(b.z() - a.z()) * t)));
+                    close_piece();
+                }
+            }
+        current.push_back(b);
+        if (cut_at_b && i + 1 < points.size())
+            close_piece();
+    }
+    close_piece();
+
+    const double       min_length = scale_(0.05);
+    std::vector<Piece> merged;
+    for (Piece &piece : pieces) {
+        if (! merged.empty() && (piece.inside == merged.back().inside || piece.length < min_length || merged.back().length < min_length)) {
+            // Only the first piece can be short here: it takes the side of the one after it.
+            if (merged.back().length < min_length)
+                merged.back().inside = piece.inside;
+            merged.back().points.insert(merged.back().points.end(), piece.points.begin() + 1, piece.points.end());
+            merged.back().length += piece.length;
+        } else
+            merged.push_back(std::move(piece));
+    }
+
+    if (merged.size() == 1) {
+        out.push_back(path);
+        out.back().support_contact = merged.front().inside;
+        return;
+    }
+    for (Piece &piece : merged) {
+        Polyline3 polyline;
+        polyline.points = std::move(piece.points);
+        out.emplace_back(std::move(polyline), path);
+        out.back().support_contact = piece.inside;
+    }
+}
+
+// Appends to out a copy of ee with its paths split by split_path(). Loops stay closed loops, their paths in order and
+// direction; a path split in pieces becomes a multi-path.
+static void split_entity(const ExtrusionEntity &ee, const Boundary &boundary, ExtrusionEntitiesPtr &out)
+{
+    ExtrusionEntity *copy = nullptr;
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&ee)) {
+        auto *split = new ExtrusionEntityCollection();
+        split->no_sort = collection->no_sort;
+        if (! collection->can_reverse())
+            split->set_reverse();
+        for (const ExtrusionEntity *child : collection->entities)
+            split_entity(*child, boundary, split->entities);
+        copy = split;
+    } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&ee)) {
+        ExtrusionPaths pieces;
+        split_path(*path, boundary, pieces);
+        if (pieces.size() == 1) {
+            auto *whole = static_cast<ExtrusionPath *>(path->clone());
+            whole->support_contact = pieces.front().support_contact;
+            copy = whole;
+        } else {
+            auto *multi_path = new ExtrusionMultiPath(std::move(pieces));
+            if (! path->can_reverse())
+                multi_path->set_reverse();
+            copy = multi_path;
+        }
+    } else if (const auto *multi_path = dynamic_cast<const ExtrusionMultiPath *>(&ee)) {
+        auto *split = new ExtrusionMultiPath(*multi_path);
+        split->paths.clear();
+        for (const ExtrusionPath &child : multi_path->paths)
+            split_path(child, boundary, split->paths);
+        copy = split;
+    } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&ee)) {
+        auto *split = new ExtrusionLoop(*loop);
+        split->paths.clear();
+        for (const ExtrusionPath &child : loop->paths)
+            split_path(child, boundary, split->paths);
+        copy = split;
+    } else
+        copy = ee.clone();
+    // ExtrusionPath's copy does not carry the wall index.
+    copy->inset_idx = ee.inset_idx;
+    out.push_back(copy);
 }
 
 } // namespace support_contact
@@ -7445,8 +7646,25 @@ LayerResult GCode::process_layer(
                        point(1) >= bbox.min(1) && point(1) < bbox.max(1) &&
                        layer.lslices[i].contour.contains(point);
             };
-            // Patched: area resting directly on support interface / raft (support_contact_rectilinear), else empty.
-            const ExPolygons contact_area = support_contact::layer_area(layer);
+            // Patched: area resting directly on support interface / raft (support_contact_rectilinear and the other
+            // support_contact_* settings), else empty.
+            const ExPolygons         contact_area   = support_contact::layer_area(layer);
+            const PrintObjectConfig &object_config  = layer.object()->config();
+            const bool               rectilinear    = ! contact_area.empty() && object_config.support_contact_rectilinear.value;
+            // Patched (support_contact_*): not on the first object layer on a raft, which keeps the raft contact settings.
+            const bool               contact_layer  = ! contact_area.empty() && ! support_contact::raft_contact_layer(layer);
+            const bool               contact_width  = contact_layer && object_config.support_contact_initial_line_width.value;
+            std::optional<support_contact::Boundary> contact_boundary;
+            if (contact_layer && (object_config.support_contact_speed.value > 0. || object_config.support_contact_flow_ratio.value > 0.))
+                contact_boundary.emplace(contact_area);
+            // Patched (support_contact_infill_first): islands resting partly on the support interface print their fill first.
+            std::vector<bool> island_infill_first(n_slices + 1, false);
+            if (contact_layer && object_config.support_contact_infill_first.value) {
+                const BoundingBox contact_bbox = get_extents(contact_area);
+                for (size_t i = 0; i < n_slices; ++ i)
+                    island_infill_first[i] = layer_surface_bboxes[i].overlap(contact_bbox) &&
+                        ! intersection_ex(layer.lslices[i], contact_area).empty();
+            }
 
             for (size_t region_id = 0; region_id < layer.regions().size(); ++ region_id) {
                 const LayerRegion *layerm = layer.regions()[region_id];
@@ -7462,12 +7680,18 @@ LayerResult GCode::process_layer(
                 std::vector<unsigned int> printing_extruders;
                 // Patched (support_contact_rectilinear): this region's part of the contact area, without strips narrower than
                 // one line (they keep their walls). Walls and fills are clipped out of it and the zigzag is added as infill.
+                // Patched (support_contact_initial_line_width): the zigzag takes the Initial layer line width; without
+                // support_contact_rectilinear it covers only the part inside the walls and only the fills are clipped out.
                 ExPolygons           region_contact;
                 ExtrusionEntitiesPtr contact_fills;
-                if (! contact_area.empty()) {
-                    region_contact = opening_ex(intersection_ex(contact_area, to_expolygons(layerm->slices.surfaces)),
-                                                float(0.5 * layerm->flow(frSolidInfill).scaled_width()) - float(SCALED_EPSILON));
-                    for (std::unique_ptr<ExtrusionEntityCollection> &fill : support_contact::rectilinear_fill(layer, *layerm, region_contact)) {
+                if (rectilinear || contact_width) {
+                    const Flow zigzag_flow = contact_width ?
+                        layerm->region().flow(*layer.object(), frSolidInfill, layer.height, true) : layerm->flow(frSolidInfill);
+                    ExPolygons area = intersection_ex(contact_area, to_expolygons(layerm->slices.surfaces));
+                    if (! rectilinear)
+                        area = intersection_ex(area, layerm->fill_expolygons);
+                    region_contact = opening_ex(area, float(0.5 * zigzag_flow.scaled_width()) - float(SCALED_EPSILON));
+                    for (std::unique_ptr<ExtrusionEntityCollection> &fill : support_contact::rectilinear_fill(layer, *layerm, region_contact, zigzag_flow)) {
                         contact_fills.push_back(fill.get());
                         split_perimeter_storage.emplace_back(std::move(fill));
                     }
@@ -7484,7 +7708,8 @@ LayerResult GCode::process_layer(
                         assert(dynamic_cast<const ExtrusionEntityCollection*>(ee) != nullptr);
                         const auto *original   = static_cast<const ExtrusionEntityCollection*>(ee);
                         const auto *extrusions = original;
-                        if (! contact_fill && ! region_contact.empty()) {
+                        if (! contact_fill && ! region_contact.empty() &&
+                            (rectilinear || entity_type == ObjectByExtruder::Island::Region::INFILL)) {
                             auto clipped = std::make_unique<ExtrusionEntityCollection>();
                             clipped->no_sort = original->no_sort;
                             if (! original->can_reverse())
@@ -7492,6 +7717,18 @@ LayerResult GCode::process_layer(
                             for (const ExtrusionEntity *child : original->entities)
                                 support_contact::clip_outside(*child, region_contact, clipped->entities);
                             split_perimeter_storage.emplace_back(std::move(clipped));
+                            extrusions = split_perimeter_storage.back().get();
+                        }
+                        // Patched (support_contact_speed / support_contact_flow_ratio): the lines printed are split where
+                        // they cross the contact boundary, the pieces on the contact marked for their speed and flow ratio.
+                        if (contact_boundary) {
+                            auto split = std::make_unique<ExtrusionEntityCollection>();
+                            split->no_sort = original->no_sort;
+                            if (! original->can_reverse())
+                                split->set_reverse();
+                            for (const ExtrusionEntity *child : extrusions->entities)
+                                support_contact::split_entity(*child, *contact_boundary, split->entities);
+                            split_perimeter_storage.emplace_back(std::move(split));
                             extrusions = split_perimeter_storage.back().get();
                         }
                         if (extrusions->entities.empty()) // This shouldn't happen but first_point() would fail.
@@ -7549,6 +7786,8 @@ LayerResult GCode::process_layer(
                                         if (islands[island_idx].by_region.empty())
                                             islands[island_idx].by_region.assign(print.num_print_regions(), ObjectByExtruder::Island::Region());
                                         islands[island_idx].by_region[region.print_region_id()].append(entity_type, current_extrusions, entity_overrides);
+                                        if (island_infill_first[island_idx])
+                                            islands[island_idx].support_contact_infill_first = true;
                                         break;
                                     }
                                 }
@@ -8093,6 +8332,7 @@ LayerResult GCode::process_layer(
                         }
                         return false;
                     };
+                    m_support_contact_infill_first = island.support_contact_infill_first;
                     {
                         // Print perimeters of regions that has is_infill_first == false
                         gcode += this->extrude_perimeters(print, by_region_specific, first_layer, false);
@@ -8112,6 +8352,7 @@ LayerResult GCode::process_layer(
                     }
                     // ironing
                     gcode += this->extrude_infill(print,by_region_specific, true);
+                    m_support_contact_infill_first = false;
                 }
 
                 if (this->config().gcode_label_objects) {
@@ -8396,6 +8637,7 @@ LayerResult GCode::process_layer(
                         // Orca resolves infill-first per region inside extrude_perimeters()
                         // (unlike BBS, which branches on a single global flag), so mirror the
                         // main instance loop's ordering exactly.
+                        m_support_contact_infill_first = island.support_contact_infill_first;
                         gcode += this->extrude_perimeters(print, by_region_specific, first_layer, false);
                         if (!has_wipe_tower && need_insert_timelapse_gcode_for_traditional
                             && printer_structure == PrinterStructure::psI3
@@ -8409,6 +8651,7 @@ LayerResult GCode::process_layer(
                         gcode += this->extrude_perimeters(print, by_region_specific, first_layer, true);
                         // ironing
                         gcode += this->extrude_infill(print, by_region_specific, true);
+                        m_support_contact_infill_first = false;
                     }
                 }
 
@@ -9249,8 +9492,9 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             // BBS: for first layer, we always print wall firstly to get better bed adhesive force
             // This behaviour is same with cura
             // Patched (raft_contact_infill_first): an object's first layer on a raft prints its walls after the fill.
+            // Patched (support_contact_infill_first): so does an island resting partly on the support interface.
             const bool region_infill_first = m_config.is_infill_first.value ||
-                (m_config.raft_contact_infill_first.value && this->object_layer_over_raft());
+                (m_config.raft_contact_infill_first.value && this->object_layer_over_raft()) || m_support_contact_infill_first;
             const bool should_print = is_first_layer ? !is_infill_first
                 : (region_infill_first == is_infill_first);
             if (!should_print) continue;
@@ -9812,8 +10056,13 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     // fill but ironing) takes the Bottom surface flow ratio in place of its own role ratio, as the bottom surface does.
     const bool raft_contact_flow = m_config.raft_contact_bottom_flow.value && this->object_layer_over_raft() &&
         (is_perimeter(path.role()) || path.role() == erGapFill || (is_infill(path.role()) && path.role() != erIroning));
+    // Patched (support_contact_flow_ratio): a piece of an object line resting directly on the support interface (marked at
+    // export, see support_contact::split_path()) takes this flow ratio in place of its own role and scarf flow ratios.
+    const bool support_contact_flow = path.support_contact && m_config.support_contact_flow_ratio.value > 0.;
 
-    if (raft_contact_flow) {
+    if (support_contact_flow) {
+        _mm3_per_mm *= m_config.support_contact_flow_ratio.value;
+    } else if (raft_contact_flow) {
         _mm3_per_mm *= m_config.bottom_solid_infill_flow_ratio;
     } else if (path.role() == erTopSolidInfill) {
         _mm3_per_mm *= NOZZLE_CONFIG(top_solid_infill_flow_ratio);
@@ -9828,8 +10077,8 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     }
 
     if (m_config.set_other_flow_ratios) {
-        if (raft_contact_flow) {
-            // Patched (raft_contact_bottom_flow): already set above.
+        if (raft_contact_flow || support_contact_flow) {
+            // Patched (raft_contact_bottom_flow, support_contact_flow_ratio): already set above.
         } else if (path.role() == erExternalPerimeter) {
             _mm3_per_mm *= m_config.outer_wall_flow_ratio;
         } else if (path.role() == erPerimeter) {
@@ -9984,6 +10233,11 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     //        m_config.max_volumetric_speed.value / _mm3_per_mm
     //    );
     //}
+    // Patched (support_contact_speed): a piece of an object line resting directly on the support interface prints at this
+    // speed in place of its role, first layer, small perimeter and overhang speeds; only the volumetric cap below applies.
+    const bool support_contact_speed = path.support_contact && m_config.support_contact_speed.value > 0.;
+    if (support_contact_speed)
+        speed = m_config.support_contact_speed.value;
     if (FILAMENT_CONFIG(filament_max_volumetric_speed) > 0) {
         // cap speed with max_volumetric_speed anyway (even if user is not using autospeed)
         speed = std::min(speed, FILAMENT_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm);
@@ -9992,7 +10246,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
 {
     double ref_speed = speed;  // stash the pre‑cap speed
     if (path.role() == erExternalPerimeter
-        && m_config.resonance_avoidance.value) {
+        && m_config.resonance_avoidance.value && !support_contact_speed) {
 
         // if our original speed was above “max”, disable RA for this loop
         if (ref_speed > m_config.max_resonance_avoidance_speed.value) {
@@ -10033,7 +10287,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     const bool need_overhang_detection = NOZZLE_CONFIG(enable_overhang_speed) ||
         (FILAMENT_CONFIG(enable_overhang_bridge_fan) && m_enable_cooling_markers);
 
-    if (need_overhang_detection && !path_on_first_layer && !object_layer_over_raft() &&
+    if (need_overhang_detection && !path_on_first_layer && !object_layer_over_raft() && !support_contact_speed &&
         (is_bridge(path.role()) || is_perimeter(path.role()))) {
             bool is_external = is_external_perimeter(path.role());
             double ref_speed   = is_external ? NOZZLE_CONFIG(outer_wall_speed) : NOZZLE_CONFIG(inner_wall_speed);

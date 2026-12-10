@@ -1102,7 +1102,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
         toggle_line(el, !support_is_tree, -1, _L("Tree supports use the Support/object XY distance for interface and base alike."));
     toggle_field("support_interface_xy_distance", have_support_material, -1, support_reason);
     toggle_field("support_base_min_width", have_support_material, -1, support_reason);
-    toggle_field("support_contact_rectilinear", have_support_material, -1, support_reason);
+    for (auto el : { "support_contact_rectilinear", "support_contact_speed", "support_contact_flow_ratio",
+                     "support_contact_initial_line_width", "support_contact_infill_first" })
+        toggle_field(el, have_support_material, -1, support_reason);
     toggle_line("support_top_contact_expansion", !support_is_tree, -1, _L("Tree supports do not use Normal support expansion."));
     toggle_field("support_top_contact_expansion", have_support_material && config->opt_float("support_expansion") > 0, -1,
                  !have_support_material ? support_reason : _L("Set Normal support expansion above zero to edit this setting."));

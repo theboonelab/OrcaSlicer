@@ -1373,6 +1373,11 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatOrPercent,      support_interface_xy_distance))
     ((ConfigOptionFloat,               support_base_min_width))
     ((ConfigOptionBool,                support_contact_rectilinear))
+    // Patched: object lines resting directly on support interface above the raft-contact layer.
+    ((ConfigOptionFloat,               support_contact_speed))
+    ((ConfigOptionFloat,               support_contact_flow_ratio))
+    ((ConfigOptionBool,                support_contact_initial_line_width))
+    ((ConfigOptionBool,                support_contact_infill_first))
     ((ConfigOptionBool,                support_ironing))
     ((ConfigOptionEnum<InfillPattern>, support_ironing_pattern))
     ((ConfigOptionPercent,             support_ironing_flow))

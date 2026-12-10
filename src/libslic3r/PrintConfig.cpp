@@ -7479,6 +7479,46 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    // Patched: object lines resting directly on support interface above the raft-contact layer.
+    def = this->add("support_contact_speed", coFloat);
+    def->label = L("Speed on support contact");
+    def->category = L("Support");
+    def->tooltip = L("Speed of every object line where an object layer rests directly on the support interface, in place of its "
+                     "own speed and overhang slowdown; 0 keeps the usual speeds. The first object layer on a raft uses the raft "
+                     "contact settings instead.");
+    def->sidetext = L("mm/s");	// millimeters per second, CIS languages need translation
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def = this->add("support_contact_flow_ratio", coFloat);
+    def->label = L("Flow ratio on support contact");
+    def->category = L("Support");
+    def->tooltip = L("Flow ratio of every object line where an object layer rests directly on the support interface, in place of "
+                     "its own flow ratio; 0 keeps the usual flow ratios. The first object layer on a raft uses the raft contact "
+                     "settings instead.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def = this->add("support_contact_initial_line_width", coBool);
+    def->label = L("Initial layer line width on support contact");
+    def->category = L("Support");
+    def->tooltip = L("Where an object layer rests directly on the support interface, the fill inside the walls prints as a "
+                     "rectilinear zigzag at the Initial layer line width. The first object layer on a raft uses the raft contact "
+                     "settings instead.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("support_contact_infill_first", coBool);
+    def->label = L("Fill before walls on support contact");
+    def->category = L("Support");
+    def->tooltip = L("An island of an object layer that rests directly on the support interface prints its fill before its walls. "
+                     "The first object layer on a raft uses the raft contact settings instead.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("support_top_contact_expansion", coBool);
     def->label = L("Expand top interface layer");
     def->category = L("Support");
