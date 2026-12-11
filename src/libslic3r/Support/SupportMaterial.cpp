@@ -471,25 +471,31 @@ static void drop_bottom_contacts_without_support_above(
         });
 }
 
-// An interface layer island with nothing above it holds nothing up: no support layer within reach on the layer directly
-// above, and no overhang of the object there. Case: a column narrower than support_base_min_width is dropped from the
-// base, but the bottom interface layers at its foot were carved out of the base before that trim and stay, pads of
-// interface filament on the top surface the column would have landed on (2026-12-08, Body6: Normal support expansion
-// carries the support of side holes 1 mm out of the hole ends into an open bore; 3 pads on 3 layers on the floor 40
-// layers below, nothing between). Top down, so a stack of such layers goes as a whole; the bottom contact under it is
-// then taken by drop_bottom_contacts_without_support_above(). Whole islands only: an island with anything above it is
-// left as it is (expansion lips past a top contact, grid outlines).
-static void drop_interface_islands_without_support_above(
-    const PrintObject &object, const SupportParameters &support_params, SupportGeneratorLayersPtr &interface_layers,
+// A support island with nothing above it holds nothing up: no support layer within reach on the layer directly above,
+// and no overhang of the object there. Case: a column narrower than support_base_min_width is dropped from the base,
+// but the bottom interface layers at its foot were carved out of the base before that trim and stay, pads of interface
+// filament on the top surface the column would have landed on (2026-12-08, Body6: Normal support expansion carries the
+// support of side holes 1 mm out of the hole ends into an open bore; 3 pads on 3 layers on the floor 40 layers below,
+// nothing between). Same with the base itself (2026-12-11, Body79 on a 3-layer raft: the expansion carries the support
+// of a window in a side wall 1 mm out past the wall face; the column under that lip goes down beside the wall to the
+// raft, the min-width trim drops it where the wall leans out close to it and keeps its foot where the wall stands back,
+// 7 layers of base filament on the raft with nothing above). Interface, base interface and base layers are checked
+// together, top down, so a stack of such layers goes as a whole; the bottom contact under it is then taken by
+// drop_bottom_contacts_without_support_above(). Raft layers are left as they are. Whole islands only: an island with
+// anything above it is left as it is (expansion lips past a top contact, grid outlines).
+static void drop_support_islands_without_support_above(
+    const PrintObject &object, const SupportParameters &support_params, const coordf_t raft_contact_top_z,
+    std::initializer_list<SupportGeneratorLayersPtr*> droppable,
     std::initializer_list<const SupportGeneratorLayersPtr*> layers_above)
 {
     const coordf_t width = std::max(support_params.support_material_flow.width(), support_params.support_material_interface_flow.width());
     const coordf_t reach = std::abs(support_params.gap_xy - support_params.gap_xy_interface) + 1.5 * width;
     SupportGeneratorLayersPtr top_down;
-    for (SupportGeneratorLayer *layer : interface_layers)
-        if (layer != nullptr && ! layer->polygons.empty())
-            top_down.emplace_back(layer);
-    std::sort(top_down.begin(), top_down.end(), [](const SupportGeneratorLayer *l, const SupportGeneratorLayer *r) { return l->print_z > r->print_z; });
+    for (SupportGeneratorLayersPtr *layers : droppable)
+        for (SupportGeneratorLayer *layer : *layers)
+            if (layer != nullptr && ! layer->polygons.empty() && layer->print_z > raft_contact_top_z + EPSILON)
+                top_down.emplace_back(layer);
+    std::stable_sort(top_down.begin(), top_down.end(), [](const SupportGeneratorLayer *l, const SupportGeneratorLayer *r) { return l->print_z > r->print_z; });
     for (SupportGeneratorLayer *layer : top_down) {
         BoundingBox bbox = get_extents(layer->polygons);
         bbox.offset(scale_(reach + width));
@@ -498,10 +504,11 @@ static void drop_interface_islands_without_support_above(
                    other->bottom_z < layer->print_z + EPSILON && other->print_z > layer->print_z + EPSILON;
         };
         Polygons above;
-        // Interface layers above this one were processed already.
-        for (const SupportGeneratorLayer *other : interface_layers)
-            if (directly_above(other))
-                polygons_append(above, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, bbox));
+        // Droppable layers above this one were processed already.
+        for (const SupportGeneratorLayersPtr *layers : droppable)
+            for (const SupportGeneratorLayer *other : *layers)
+                if (directly_above(other))
+                    polygons_append(above, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, bbox));
         for (const SupportGeneratorLayersPtr *layers : layers_above)
             for (const SupportGeneratorLayer *other : *layers)
                 if (directly_above(other))
@@ -664,9 +671,10 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
         this->taper_interface_layers_xy_gap(object, top_contacts, bottom_contacts, intermediate_layers, base_interface_layers, interface_layers);
     }
 
-    BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping interface islands and bottom contacts with no support above";
-    drop_interface_islands_without_support_above(object, m_support_params, interface_layers,
-        { &intermediate_layers, &base_interface_layers, &top_contacts });
+    BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping support islands and bottom contacts with no support above";
+    drop_support_islands_without_support_above(object, m_support_params,
+        m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0.,
+        { &interface_layers, &base_interface_layers, &intermediate_layers }, { &top_contacts });
     drop_bottom_contacts_without_support_above(object, m_support_params, bottom_contacts,
         { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts });
 
