@@ -1102,6 +1102,12 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
         toggle_line(el, !support_is_tree, -1, _L("Tree supports use the Support/object XY distance for interface and base alike."));
     toggle_field("support_interface_xy_distance", have_support_material, -1, support_reason);
     toggle_field("support_base_min_width", have_support_material, -1, support_reason);
+    // Support base blocks are implemented for normal supports only.
+    for (auto el : {"support_base_block_size", "support_base_block_gap"})
+        toggle_line(el, !support_is_tree, -1, _L("Tree supports are not cut into blocks."));
+    toggle_field("support_base_block_size", have_support_material, -1, support_reason);
+    toggle_field("support_base_block_gap", have_support_material && config->opt_float("support_base_block_size") > 0, -1,
+                 !have_support_material ? support_reason : _L("Set Base block size above zero to edit this setting."));
     for (auto el : { "support_contact_rectilinear", "support_contact_speed", "support_contact_flow_ratio",
                      "support_contact_initial_line_width", "support_contact_infill_first" })
         toggle_field(el, have_support_material, -1, support_reason);

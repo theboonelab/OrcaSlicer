@@ -805,6 +805,130 @@ static void drop_support_islands_without_support_above(
     }
 }
 
+// Orca patch: support base blocks (support_base_block_size, support_base_block_gap).
+// Stock fills each base layer as one lattice with one wall loop round each island, so the base filament prints as a
+// single piece, a closed shell round the part wherever support surrounds it, which only comes off by breaking it
+// (2026-12-12, Body81, snug, ASA base under a HIPS interface: the base is one piece on 265 of its 435 layers above the
+// raft and a closed ring round part material on 181). Here the base (intermediate) layers are cut by a grid of gaps
+// into blocks. The grid is the same on every layer, so each block is a column of its own with its own wall loop,
+// standing on the raft or on a bottom interface and carrying the interface layers, which stay whole and bridge the
+// gaps. The raft stays whole, and so does the flange on the plate when there is no raft.
+// The grid follows the support pattern angle and divides the footprint of all the base layers evenly: no block is
+// wider than the block size, and the footprint's own edges cut no slivers. A piece smaller than 15 % of a full block
+// would be a thin column of its own: it gets back the stretch of gap it shares the most of with a neighbour and so
+// stays part of that neighbour's block (up to 3 rounds, for a piece that is still too small with its neighbour).
+static void cut_support_base_into_blocks(
+    const SupportParameters &support_params, const bool has_raft, const coordf_t raft_contact_top_z,
+    SupportGeneratorLayersPtr &intermediate_layers)
+{
+    const coordf_t size = support_params.base_block_size;
+    const coordf_t gap  = support_params.base_block_gap;
+    if (size <= 0. || gap <= 0.)
+        return;
+    SupportGeneratorLayersPtr layers;
+    for (SupportGeneratorLayer *layer : intermediate_layers)
+        if (layer != nullptr && ! layer->polygons.empty() &&
+            (has_raft ? layer->print_z > raft_contact_top_z + EPSILON : layer->bottom_z > EPSILON))
+            layers.emplace_back(layer);
+    if (layers.empty())
+        return;
+
+    // The grid is laid out in the frame of the support pattern.
+    const double angle   = double(support_params.base_angle);
+    const bool   rotated = std::abs(angle) > EPSILON;
+    BoundingBox  bbox;
+    for (const SupportGeneratorLayer *layer : layers)
+        if (rotated) {
+            Polygons polygons = layer->polygons;
+            polygons_rotate(polygons, - angle);
+            bbox.merge(get_extents(polygons));
+        } else
+            bbox.merge(get_extents(layer->polygons));
+    const coord_t gap_scaled = coord_t(scale_(gap));
+    const coord_t margin     = coord_t(scale_(1.));
+    // Gaps at constant x (strips along y), or at constant y.
+    auto strips = [&bbox, size, gap, gap_scaled, margin](const bool along_y) {
+        const coord_t lo     = along_y ? bbox.min.x() : bbox.min.y();
+        const coord_t extent = (along_y ? bbox.max.x() : bbox.max.y()) - lo;
+        const int     count  = std::max(1, int(std::ceil((double(extent) * SCALING_FACTOR + gap) / (size + gap) - EPSILON)));
+        const double  width  = (double(extent) - double(count - 1) * double(gap_scaled)) / double(count);
+        Polygons      out;
+        for (int i = 1; i < count; ++ i) {
+            const coord_t a = lo + coord_t(std::round(double(i) * width + double(i - 1) * double(gap_scaled)));
+            const coord_t b = a + gap_scaled;
+            if (along_y)
+                out.emplace_back(Polygon{ Point(a, bbox.min.y() - margin), Point(b, bbox.min.y() - margin),
+                                          Point(b, bbox.max.y() + margin), Point(a, bbox.max.y() + margin) });
+            else
+                out.emplace_back(Polygon{ Point(bbox.min.x() - margin, a), Point(bbox.max.x() + margin, a),
+                                          Point(bbox.max.x() + margin, b), Point(bbox.min.x() - margin, b) });
+        }
+        return out;
+    };
+    const Polygons strips_x = strips(true);
+    const Polygons strips_y = strips(false);
+    if (strips_x.empty() && strips_y.empty())
+        return;
+    Polygons gaps = union_(strips_x, strips_y);
+    // Stretches of gap between two blocks: without the crossings, so that a stretch borders one block on each side.
+    Polygons between_x = diff(strips_x, strips_y);
+    Polygons between_y = diff(strips_y, strips_x);
+    if (rotated) {
+        polygons_rotate(gaps, angle);
+        polygons_rotate(between_x, angle);
+        polygons_rotate(between_y, angle);
+    }
+
+    const double min_area = 0.15 * sqr(scale_(size));
+    // A stretch of gap beside a piece lies within the gap width of it.
+    const float  reach    = float(gap_scaled) + float(scale_(0.02));
+    // A stretch given back is grown by this, so no hairline of gap stays between it and the two blocks.
+    const float  overlap  = float(scale_(0.01));
+    const float  hair     = float(scale_(0.005));
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
+        [&layers, &gaps, &between_x, &between_y, min_area, reach, overlap, hair](const tbb::blocked_range<size_t> &range) {
+            for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
+                SupportGeneratorLayer &layer    = *layers[idx];
+                const Polygons         original = union_(layer.polygons);
+                Polygons stretches_x = intersection(between_x, original);
+                Polygons stretches_y = intersection(between_y, original);
+                if (stretches_x.empty() && stretches_y.empty())
+                    continue;
+                // Cut with the whole strips, which run past the layer's outline: cut with the strips clipped to the outline,
+                // two blocks stay one polygon wherever a gap leaves the outline, joined by a seam of no width.
+                Polygons cut    = gaps;
+                Polygons blocks = diff(original, cut);
+                for (int round = 0; round < 3; ++ round) {
+                    Polygons given_back;
+                    // Shrunk by a hair, so that pieces touching along a line count as separate pieces.
+                    for (const ExPolygon &piece : offset_ex(blocks, - hair)) {
+                        if (piece.area() >= min_area)
+                            continue;
+                        const Polygons within     = expand(to_polygons(piece), reach + hair);
+                        ExPolygons     candidates = intersection_ex(stretches_x, within);
+                        append(candidates, intersection_ex(stretches_y, within));
+                        const ExPolygon *best      = nullptr;
+                        double           best_area = 0.;
+                        for (const ExPolygon &candidate : candidates)
+                            if (const double area = candidate.area(); area > best_area) {
+                                best_area = area;
+                                best      = &candidate;
+                            }
+                        if (best != nullptr)
+                            polygons_append(given_back, expand(to_polygons(*best), overlap));
+                    }
+                    if (given_back.empty())
+                        break;
+                    cut         = diff(cut, given_back);
+                    stretches_x = diff(stretches_x, given_back);
+                    stretches_y = diff(stretches_y, given_back);
+                    blocks      = diff(original, cut);
+                }
+                layer.polygons = std::move(blocks);
+            }
+        });
+}
+
 void PrintObjectSupportMaterial::generate(PrintObject &object)
 {
     BOOST_LOG_TRIVIAL(info) << "Support generator - Start";
@@ -967,6 +1091,12 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
 
     if (object.print()->canceled())
         return;
+
+    // After the raft, which is laid out from the uncut column bases.
+    if (m_support_params.base_block_size > 0. && m_support_params.base_block_gap > 0.) {
+        BOOST_LOG_TRIVIAL(info) << "Support generator - Cutting the base into blocks";
+        cut_support_base_into_blocks(m_support_params, m_slicing_params.has_raft(), m_slicing_params.raft_contact_top_z, intermediate_layers);
+    }
 
 #ifdef SLIC3R_DEBUG
     for (const SupportGeneratorLayer *l : interface_layers)

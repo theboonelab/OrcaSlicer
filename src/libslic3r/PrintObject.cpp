@@ -1609,6 +1609,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "support_object_first_layer_gap"
             || opt_key == "support_interface_xy_distance"
             || opt_key == "support_base_min_width"
+            || opt_key == "support_base_block_size"
+            || opt_key == "support_base_block_gap"
             || opt_key == "support_base_pattern_spacing"
             || opt_key == "support_expansion"
             || opt_key == "support_top_contact_expansion"

@@ -7469,6 +7469,32 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(1.));
 
+    // Patched: support base blocks.
+    def = this->add("support_base_block_size", coFloat);
+    def->label = L("Base block size");
+    def->category = L("Support");
+    def->tooltip = L("Cuts the support base into separate blocks no wider than this, so it breaks away block by block instead of "
+                     "coming off as one piece wrapped around the part. The cuts run on the same grid on every layer: each block "
+                     "is a column of its own with its own wall. Interface layers and the raft are not cut. A piece smaller than "
+                     "15% of a full block stays joined to a neighboring block. Smaller blocks break away more easily but are "
+                     "less stable while printing. 0 disables it. Normal supports only.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 1000;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def = this->add("support_base_block_gap", coFloat);
+    def->label = L("Base block gap");
+    def->category = L("Support");
+    def->tooltip = L("Width of the gap left between neighboring support base blocks. Too small and the blocks fuse together. "
+                     "Used only when Base block size is above zero. Normal supports only.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 10;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.6));
+
     def = this->add("support_contact_rectilinear", coBool);
     def->label = L("Rectilinear only on support contact");
     def->category = L("Support");

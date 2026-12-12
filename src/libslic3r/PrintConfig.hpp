@@ -1372,6 +1372,9 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,               support_object_first_layer_gap))
     ((ConfigOptionFloatOrPercent,      support_interface_xy_distance))
     ((ConfigOptionFloat,               support_base_min_width))
+    // Patched: the support base is cut into separate blocks (0 = off), this far apart.
+    ((ConfigOptionFloat,               support_base_block_size))
+    ((ConfigOptionFloat,               support_base_block_gap))
     ((ConfigOptionBool,                support_contact_rectilinear))
     // Patched: object lines resting directly on support interface above the raft-contact layer.
     ((ConfigOptionFloat,               support_contact_speed))
