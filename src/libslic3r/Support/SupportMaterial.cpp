@@ -413,6 +413,32 @@ static void trim_support_layers_by_belt_floor(
     const SlicingParameters &slicing_params, const PrintConfig &print_config,
     const PrintObject &object, SupportGeneratorLayersPtr &support_layers);
 
+// Support blockers per object layer: blocker volumes and painted blocker facets, grown a little as for the overhangs
+// (SupportAnnotations). Empty when the object has none.
+static std::vector<Polygons> support_blockers_per_object_layer(const PrintObject &object)
+{
+    std::vector<Polygons> blockers = object.slice_support_blockers();
+    object.project_and_append_custom_facets(false, EnforcerBlockerType::BLOCKER, blockers);
+    for (Polygons &blocker : blockers)
+        if (! blocker.empty())
+            blocker = expand(union_(blocker), float(1000. * SCALED_EPSILON));
+    return blockers;
+}
+
+// Overhang of the object layer `upper` over the object below it (`below`, clipped), as something support holds up:
+// slivers of sloped walls narrower than a width are no overhang, and neither is what a support blocker covers on
+// `upper` (the user asked for no support there; detect_overhangs() never made a top contact for it).
+static Polygons object_overhang_to_hold(
+    const PrintObject &object, const Layer &upper, const Polygons &below, const BoundingBox &bbox,
+    const std::vector<Polygons> &blockers, coordf_t width)
+{
+    Polygons overhang = diff(ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(upper.lslices), bbox), below);
+    const size_t idx = upper.id() - object.slicing_parameters().raft_layers();
+    if (! overhang.empty() && idx < blockers.size() && ! blockers[idx].empty())
+        overhang = diff(overhang, ClipperUtils::clip_clipper_polygons_with_subject_bbox(blockers[idx], bbox));
+    return opening(overhang, float(0.5 * scale_(width)));
+}
+
 // A bottom contact is the interface pad laid on an object's top surface where the projected support column lands. The
 // projection is wider than the support finally printed above it (it is trimmed by the object only, not by the XY gap,
 // and its grid outline can step past a thin wall), and the base above may be trimmed further (base XY gap, minimum
@@ -421,7 +447,7 @@ static void trim_support_layers_by_belt_floor(
 // the layer directly above it; reach is measured around the object at the pad's layer, never across it.
 static void drop_bottom_contacts_without_support_above(
     const PrintObject &object, const SupportParameters &support_params, SupportGeneratorLayersPtr &bottom_contacts,
-    std::initializer_list<const SupportGeneratorLayersPtr*> layers_above)
+    std::initializer_list<const SupportGeneratorLayersPtr*> layers_above, const std::vector<Polygons> &blockers)
 {
     // How far a pad legitimately reaches past the support above it: the pad was grown by a support width from where the
     // column touches, sits at the interface gap while the layer above may keep up to the base gap, and dense line ends
@@ -450,11 +476,10 @@ static void drop_bottom_contacts_without_support_above(
                     obstacles = ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(object_layer->lslices), bbox);
                     // Where the gap to an overhang is a single layer, the top contact was trimmed away by this pad
                     // (trim_top_contacts_by_bottom_contacts) and the object itself rests on it: overhangs of the object
-                    // layer above count as support above. Slivers of sloped walls narrower than a width are no overhang.
+                    // layer above count as support above. Slivers of sloped walls narrower than a width are no overhang,
+                    // and neither is a blocked one.
                     if (const Layer *upper = object_layer->upper_layer; upper != nullptr)
-                        polygons_append(above, opening(diff(
-                            ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(upper->lslices), bbox), obstacles),
-                            float(0.5 * scale_(width))));
+                        polygons_append(above, object_overhang_to_hold(object, *upper, obstacles, bbox, blockers, width));
                 }
                 if (above.empty()) {
                     contact->polygons.clear();
@@ -483,10 +508,14 @@ static void drop_bottom_contacts_without_support_above(
 // together, top down, so a stack of such layers goes as a whole; the bottom contact under it is then taken by
 // drop_bottom_contacts_without_support_above(). Raft layers are left as they are. Whole islands only: an island with
 // anything above it is left as it is (expansion lips past a top contact, grid outlines).
+// An overhang a support blocker covers holds nothing up either (2026-12-11, Body79: a blocker painted on a 1.5 x 0.75 mm
+// slot through a 1.3 mm wall; the window above the slot is supported, snug's closing (2 mm) carries that column's
+// footprint across the wall down to the slot floor, a bottom contact + 3 interface layers fill the slot up to its blocked
+// ceiling, and the ceiling, counted as object overhang, kept them).
 static void drop_support_islands_without_support_above(
     const PrintObject &object, const SupportParameters &support_params, const coordf_t raft_contact_top_z,
     std::initializer_list<SupportGeneratorLayersPtr*> droppable,
-    std::initializer_list<const SupportGeneratorLayersPtr*> layers_above)
+    std::initializer_list<const SupportGeneratorLayersPtr*> layers_above, const std::vector<Polygons> &blockers)
 {
     const coordf_t width = std::max(support_params.support_material_flow.width(), support_params.support_material_interface_flow.width());
     const coordf_t reach = std::abs(support_params.gap_xy - support_params.gap_xy_interface) + 1.5 * width;
@@ -513,13 +542,12 @@ static void drop_support_islands_without_support_above(
             for (const SupportGeneratorLayer *other : *layers)
                 if (directly_above(other))
                     polygons_append(above, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, bbox));
-        // The object resting on this layer counts as well; slivers of sloped walls narrower than a width are no overhang.
+        // The object resting on this layer counts as well; slivers of sloped walls narrower than a width are no overhang,
+        // and neither is an overhang a support blocker covers.
         if (const Layer *object_layer = object.get_layer_at_printz(layer->print_z, EPSILON); object_layer != nullptr)
             if (const Layer *upper = object_layer->upper_layer; upper != nullptr)
-                polygons_append(above, opening(diff(
-                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(upper->lslices), bbox),
-                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(object_layer->lslices), bbox)),
-                    float(0.5 * scale_(width))));
+                polygons_append(above, object_overhang_to_hold(object, *upper,
+                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons(object_layer->lslices), bbox), bbox, blockers, width));
         if (above.empty()) {
             layer->polygons.clear();
             continue;
@@ -672,11 +700,14 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     }
 
     BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping support islands and bottom contacts with no support above";
-    drop_support_islands_without_support_above(object, m_support_params,
-        m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0.,
-        { &interface_layers, &base_interface_layers, &intermediate_layers }, { &top_contacts });
-    drop_bottom_contacts_without_support_above(object, m_support_params, bottom_contacts,
-        { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts });
+    {
+        const std::vector<Polygons> blockers = support_blockers_per_object_layer(object);
+        drop_support_islands_without_support_above(object, m_support_params,
+            m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0.,
+            { &interface_layers, &base_interface_layers, &intermediate_layers }, { &top_contacts }, blockers);
+        drop_bottom_contacts_without_support_above(object, m_support_params, bottom_contacts,
+            { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts }, blockers);
+    }
 
     BOOST_LOG_TRIVIAL(info) << "Support generator - Creating raft";
 
