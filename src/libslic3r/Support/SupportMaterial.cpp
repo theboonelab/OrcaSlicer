@@ -23,6 +23,7 @@
 #include <agg/agg_rendering_buffer.h>
 #include <agg/agg_renderer_base.h>
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <iterator>
@@ -439,6 +440,243 @@ static Polygons object_overhang_to_hold(
     return opening(overhang, float(0.5 * scale_(width)));
 }
 
+// Part of a triangle between two z planes, projected to XY: at most 5 points, collinear for a vertical triangle.
+static Points triangle_slab_projection(const std::array<Vec3d, 3> &triangle, const double z_lo, const double z_hi)
+{
+    boost::container::static_vector<Vec3d, 8> in(triangle.begin(), triangle.end()), out;
+    for (const bool lower : { true, false }) {
+        const double z = lower ? z_lo : z_hi;
+        out.clear();
+        for (size_t i = 0; i < in.size(); ++ i) {
+            const Vec3d &a = in[i];
+            const Vec3d &b = in[(i + 1) % in.size()];
+            const bool   a_inside = lower ? a.z() >= z : a.z() <= z;
+            const bool   b_inside = lower ? b.z() >= z : b.z() <= z;
+            if (a_inside)
+                out.emplace_back(a);
+            if (a_inside != b_inside)
+                out.emplace_back(a + (b - a) * ((z - a.z()) / (b.z() - a.z())));
+        }
+        in = out;
+        if (in.empty())
+            break;
+    }
+    Points points;
+    points.reserve(in.size());
+    for (const Vec3d &v : in)
+        points.emplace_back(Point(scale_(v.x()), scale_(v.y())));
+    return points;
+}
+
+// A face painted as support blocker gets no support at all: none holding it up, none standing on it, none beside it.
+// Stock applies the paint to overhang detection only (the overhang under a painted down-facing face makes no top
+// contact); support made for anything else still goes where the footprint of its column takes it. Case (2026-12-11,
+// Body81: 13 holes through walls and webs painted all around, snug): 8 of them printed with interface filament inside,
+// bottom contact + interface layers standing on the painted hole floor, interface against the painted sides and under
+// the painted ceiling, all of it part of the support of the unpainted bore the hole opens into (one island through the
+// hole, so drop_support_islands_without_support_above() keeps it), or of the footprint snug's closing carries across
+// the wall. Paint on an up-facing or vertical face did nothing at all.
+// Returns per object layer where support may not be (empty vector: nothing painted):
+// - under a painted down-facing face, down to the first object surface below it,
+// - above a painted up-facing face, up to the first object surface above it: support standing on the face would touch
+//   it, and a column cannot start in the air above it, so whatever stood there goes as a whole,
+// - within `clearance` (XY) of a painted face of any orientation, in the layers the face passes and one layer below
+//   and above them.
+// The zones are cut out of every support layer (trim_support_layers_by_blocked_zones()), and an object overhang inside
+// one makes no top contact and holds nothing up (append_support_blocked_zones()): on Body81 one painted hole goes on
+// as an unpainted, narrower bore 0.6 mm long that opens into a slot; the roof of that section is an overhang of its
+// own, and with the support layers cut alone its support stayed as a stub in the slot in front of the hole's mouth,
+// holding up those 0.6 mm. An unpainted overhang that reaches farther from the paint than the clearance keeps its
+// support beyond the clearance (same part: the narrower bore, about 2 mm long, behind the mirrored painted hole).
+// Blocker volumes (modifier meshes) are not part of this: they act on overhang detection only, as before.
+static std::vector<Polygons> support_blocked_zones(const PrintObject &object, const coordf_t clearance)
+{
+    const auto             layers = object.layers();
+    std::vector<Polygons>  down(layers.size()), up(layers.size());
+    std::vector<Polylines> outlines(layers.size());
+    bool                   painted = false;
+    const Transform3d      object_trafo = object.trafo_sliced();
+    for (const ModelVolume *mv : object.model_object()->volumes) {
+        if (! mv->is_model_part())
+            continue;
+        const indexed_triangle_set facets = mv->supported_facets.get_facets_strict(*mv, EnforcerBlockerType::BLOCKER);
+        if (facets.indices.empty())
+            continue;
+        const Transform3d tr     = object_trafo * mv->get_matrix();
+        const double      mirror = tr.linear().determinant() > 0. ? 1. : -1.;
+        for (const auto &indices : facets.indices) {
+            std::array<Vec3d, 3> triangle;
+            for (int i = 0; i < 3; ++ i)
+                triangle[i] = tr * facets.vertices[indices(i)].cast<double>();
+            const Vec3d  normal = (triangle[1] - triangle[0]).cross(triangle[2] - triangle[0]);
+            const double length = normal.norm();
+            if (length == 0.)
+                continue;
+            // Faces within about half a degree of vertical cast no shadow.
+            const double nz    = mirror * normal.z() / length;
+            const double z_min = std::min({ triangle[0].z(), triangle[1].z(), triangle[2].z() });
+            const double z_max = std::max({ triangle[0].z(), triangle[1].z(), triangle[2].z() });
+            // Layers are sliced at slice_z, the middle of their slab, in the frame of trafo_sliced().
+            auto it = std::lower_bound(layers.begin(), layers.end(), z_min - EPSILON,
+                [](const Layer *layer, const double z) { return layer->slice_z + 0.5 * layer->height < z; });
+            bool   first    = true;
+            size_t last_idx = layers.size();
+            for (; it != layers.end(); ++ it) {
+                const Layer &layer = **it;
+                const double lo    = layer.slice_z - 0.5 * layer.height - EPSILON;
+                const double hi    = layer.slice_z + 0.5 * layer.height + EPSILON;
+                if (lo > z_max)
+                    break;
+                Points points = triangle_slab_projection(triangle, lo, hi);
+                if (points.size() < 2)
+                    continue;
+                const size_t idx = size_t(it - layers.begin());
+                painted = true;
+                if (points.size() >= 3 && std::abs(nz) > 0.01) {
+                    Polygon polygon(points);
+                    if (! polygon.is_counter_clockwise())
+                        polygon.reverse();
+                    (nz < 0. ? down : up)[idx].emplace_back(std::move(polygon));
+                }
+                // Outlines are grown as lines, so the part of a vertical face (no area in projection) counts as well.
+                points.emplace_back(points.front());
+                // One layer below the face as well: a bead there lies against the lowest edge of a painted hole.
+                if (first && idx > 0)
+                    outlines[idx - 1].emplace_back(points);
+                first = false;
+                outlines[idx].emplace_back(std::move(points));
+                last_idx = idx;
+            }
+            // And one layer above.
+            if (last_idx + 1 < layers.size())
+                outlines[last_idx + 1].emplace_back(Polyline(outlines[last_idx].back()));
+        }
+    }
+    if (! painted)
+        return {};
+
+    std::vector<Polygons> zones(layers.size());
+    // A shadow passes the object layer by layer; what the object covers ends there. The sliced contours are not the
+    // painted mesh's (XY contour / hole compensation, elephant foot compensation: up to ~0.1 mm), so the cut leaves
+    // strips along wall faces. Strips narrower than twice this are that noise, not shadow: they would otherwise run
+    // down the wall below a painted hole and, grown by the clearance, notch the support beside the wall. Only the
+    // zone loses them; the running shadow keeps every strip, so that the shadow of a steep face (a thin strip per
+    // layer) adds up.
+    const float sliver = float(scale_(0.125));
+    Polygons    shadow;
+    for (size_t idx = layers.size(); idx -- > 0;) {
+        if (! shadow.empty()) {
+            shadow = diff(shadow, layers[idx]->lslices);
+            zones[idx] = opening(shadow, sliver);
+        }
+        if (! down[idx].empty())
+            shadow = union_(shadow, down[idx]);
+    }
+    shadow.clear();
+    for (size_t idx = 0; idx < layers.size(); ++ idx) {
+        if (! shadow.empty()) {
+            shadow = diff(shadow, layers[idx]->lslices);
+            polygons_append(zones[idx], opening(shadow, sliver));
+        }
+        if (! up[idx].empty())
+            shadow = union_(shadow, up[idx]);
+    }
+
+    const float delta = float(scale_(clearance));
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
+        [&zones, &down, &up, &outlines, delta](const tbb::blocked_range<size_t> &range) {
+            for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
+                Polygons zone = std::move(zones[idx]);
+                polygons_append(zone, down[idx]);
+                polygons_append(zone, up[idx]);
+                if (! zone.empty())
+                    zone = expand(union_(zone), delta);
+                if (! outlines[idx].empty())
+                    polygons_append(zone, offset(outlines[idx], delta, jtSquare, 0., etOpenSquare));
+                zones[idx] = union_(zone);
+            }
+        });
+    return zones;
+}
+
+// `polygons` without `zone`, and without what the cut leaves narrower than `min_width` beside the zone: the whole
+// piece (support: it would print as a stray single line), or only its part within `min_width` of the zone (overhangs:
+// the strip of a sloped wall is thin all along and only passes the zone).
+static Polygons diff_blocked_zone(const Polygons &polygons, const Polygons &zone, const float min_width, const bool whole_pieces)
+{
+    Polygons out = diff(polygons, zone);
+    if (min_width > 0.f && ! out.empty())
+        if (Polygons thin = diff(out, opening(out, 0.5f * min_width)); ! thin.empty()) {
+            const Polygons near_zone = offset(zone, min_width + float(SCALED_EPSILON));
+            if (whole_pieces) {
+                ExPolygons drop;
+                for (ExPolygon &piece : union_ex(thin))
+                    if (! intersection(near_zone, piece).empty())
+                        drop.emplace_back(std::move(piece));
+                if (! drop.empty())
+                    out = diff(out, drop);
+            } else if (thin = intersection(thin, near_zone); ! thin.empty())
+                out = diff(out, thin);
+        }
+    return out;
+}
+
+// Support blockers per object layer (overhang detection, what counts as held up) with the zones added.
+static void append_support_blocked_zones(std::vector<Polygons> &blockers, const std::vector<Polygons> &zones)
+{
+    if (blockers.size() < zones.size())
+        blockers.resize(zones.size());
+    for (size_t idx = 0; idx < zones.size(); ++ idx)
+        if (! zones[idx].empty()) {
+            polygons_append(blockers[idx], zones[idx]);
+            blockers[idx] = union_(blockers[idx]);
+        }
+}
+
+// XY clearance of support from a face painted as support blocker: the base gap, and no less than an interface line
+// (the interface gap may be 0).
+static coordf_t support_blocked_zone_clearance(const SupportParameters &support_params)
+{
+    return std::max<coordf_t>(support_params.gap_xy, support_params.support_material_interface_flow.width());
+}
+
+// Cut the zones of support_blocked_zones() out of support layers: each support layer loses the zones of the object
+// layers it shares height with. Raft layers are left as they are. Per list, pieces narrower than `min_width` that the
+// cut leaves next to a zone are dropped as well (they would print as stray single lines).
+static void trim_support_layers_by_blocked_zones(
+    const PrintObject &object, const std::vector<Polygons> &zones, const coordf_t raft_contact_top_z,
+    std::initializer_list<std::pair<SupportGeneratorLayersPtr*, coordf_t>> lists)
+{
+    const auto layers = object.layers();
+    assert(zones.size() == layers.size());
+    for (const std::pair<SupportGeneratorLayersPtr*, coordf_t> &list : lists) {
+        SupportGeneratorLayersPtr &support_layers   = *list.first;
+        const float                min_width_scaled = float(scale_(list.second));
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, support_layers.size()),
+            [&object, &zones, &layers, &support_layers, raft_contact_top_z, min_width_scaled](const tbb::blocked_range<size_t> &range) {
+                for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
+                    SupportGeneratorLayer *support_layer = support_layers[idx];
+                    if (support_layer == nullptr || support_layer->polygons.empty() || support_layer->print_z < raft_contact_top_z + EPSILON)
+                        continue;
+                    BoundingBox bbox = get_extents(support_layer->polygons);
+                    bbox.offset(scale_(1.) + 2 * coord_t(min_width_scaled));
+                    Polygons zone;
+                    auto it = std::lower_bound(layers.begin(), layers.end(), support_layer->bottom_print_z() + EPSILON,
+                        [](const Layer *layer, const coordf_t z) { return layer->print_z <= z; });
+                    for (; it != layers.end() && (*it)->bottom_z() < support_layer->print_z - EPSILON; ++ it)
+                        if (const Polygons &layer_zone = zones[size_t(it - layers.begin())]; ! layer_zone.empty())
+                            polygons_append(zone, ClipperUtils::clip_clipper_polygons_with_subject_bbox(layer_zone, bbox));
+                    if (zone.empty())
+                        continue;
+                    support_layer->polygons = diff_blocked_zone(support_layer->polygons, zone, min_width_scaled, true);
+                    for (std::unique_ptr<Polygons> *extra : { &support_layer->contact_polygons, &support_layer->overhang_polygons, &support_layer->enforcer_polygons })
+                        if (*extra != nullptr && ! (*extra)->empty())
+                            **extra = diff(**extra, zone);
+                }
+            });
+    }
+}
+
 // A bottom contact is the interface pad laid on an object's top surface where the projected support column lands. The
 // projection is wider than the support finally printed above it (it is trimmed by the object only, not by the XY gap,
 // and its grid outline can step past a thin wall), and the base above may be trimmed further (base XY gap, minimum
@@ -699,9 +937,20 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
         this->taper_interface_layers_xy_gap(object, top_contacts, bottom_contacts, intermediate_layers, base_interface_layers, interface_layers);
     }
 
+    std::vector<Polygons> blockers = support_blockers_per_object_layer(object);
+    // Before the next step, which then takes what the cut leaves with nothing above it. The zones are computed a second
+    // time here (top_contact_layers() blocked the overhangs with them); sharing them would take a member.
+    if (const std::vector<Polygons> blocked = support_blocked_zones(object, support_blocked_zone_clearance(m_support_params)); ! blocked.empty()) {
+        BOOST_LOG_TRIVIAL(info) << "Support generator - Clearing support from painted support blockers";
+        const coordf_t interface_width = m_support_params.support_material_interface_flow.width();
+        trim_support_layers_by_blocked_zones(object, blocked, m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0.,
+            { { &top_contacts, interface_width }, { &bottom_contacts, interface_width }, { &interface_layers, interface_width },
+              { &base_interface_layers, m_support_params.base_min_width }, { &intermediate_layers, m_support_params.base_min_width } });
+        append_support_blocked_zones(blockers, blocked);
+    }
+
     BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping support islands and bottom contacts with no support above";
     {
-        const std::vector<Polygons> blockers = support_blockers_per_object_layer(object);
         drop_support_islands_without_support_above(object, m_support_params,
             m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0.,
             { &interface_layers, &base_interface_layers, &intermediate_layers }, { &top_contacts }, blockers);
@@ -1611,6 +1860,8 @@ struct SupportAnnotations
 
     std::vector<Polygons>         enforcers_layers;
     std::vector<Polygons>         blockers_layers;
+    // Orca patch: support_blocked_zones(), filled by top_contact_layers(). Empty when nothing is painted.
+    std::vector<Polygons>         blocked_zones;
     const std::vector<Polygons>&  buildplate_covered;
 };
 
@@ -1781,6 +2032,14 @@ static inline ExPolygons detect_overhangs(
                 const auto& blocker = annotations.blockers_layers[layer_id];
                 diff_polygons = diff(diff_polygons, blocker);
                 layer.sharp_tails = diff_ex(layer.sharp_tails, blocker);
+            }
+            // Orca patch: an overhang inside the zone of a painted support blocker gets no support either
+            // (support_blocked_zones()), and the strip narrower than a perimeter that this leaves beside the zone is
+            // no overhang of its own.
+            if (!annotations.blocked_zones.empty() && !annotations.blocked_zones[layer_id].empty()) {
+                const Polygons& zone = annotations.blocked_zones[layer_id];
+                diff_polygons = diff_blocked_zone(diff_polygons, zone, fw, false);
+                layer.sharp_tails = diff_ex(layer.sharp_tails, zone);
             }
 
             if (bridge_no_support) {
@@ -2394,6 +2653,9 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
 
     // Slice support enforcers / support blockers.
     SupportAnnotations annotations(object, buildplate_covered);
+    // Orca patch: faces painted as support blocker also block the overhangs within their zones.
+    if (this->has_support())
+        annotations.blocked_zones = support_blocked_zones(object, support_blocked_zone_clearance(m_support_params));
 
     // Output layers, sorted by top Z.
     SupportGeneratorLayersPtr contact_out;
@@ -2518,6 +2780,9 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
                         const auto& blocker = annotations.blockers_layers[layer_nr];
                         overhang            = diff_ex(overhang, blocker);
                     }
+                    // Orca patch: nor inside the zone of a painted support blocker.
+                    if (!annotations.blocked_zones.empty() && !annotations.blocked_zones[layer_nr].empty())
+                        overhang = diff_ex(overhang, annotations.blocked_zones[layer_nr]);
 
                     append(overhangs_per_layers[layer_nr], overhang);
                 }
