@@ -7476,7 +7476,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Cuts the support base into separate blocks no wider than this, so it breaks away block by block instead of "
                      "coming off as one piece wrapped around the part. The cuts run on the same grid on every layer: each block "
                      "is a column of its own with its own wall. Interface layers and the raft are not cut. A piece smaller than "
-                     "15% of a full block stays joined to a neighboring block. Smaller blocks break away more easily but are "
+                     "Base block minimum size stays joined to a neighboring block. Smaller blocks break away more easily but are "
                      "less stable while printing. 0 disables it. Normal supports only.");
     def->sidetext = L("mm");
     def->min = 0;
@@ -7495,6 +7495,19 @@ void PrintConfigDef::init_fff_params()
     def->max = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.6));
+
+    def = this->add("support_base_block_min_size", coPercent);
+    def->label = L("Base block minimum size");
+    def->category = L("Support");
+    def->tooltip = L("No support block prints smaller than this share of Base block size (50% of 6 mm = 3 mm: nothing under a "
+                     "3 x 3 mm square). A block that the cuts leave smaller is joined to the block beside it. A support column "
+                     "that is smaller than this on its own, before any cut, is widened to it, away from the part, down to the "
+                     "raft or the plate. 0 = no minimum. Used only when Base block size is above zero. Normal supports only.");
+    def->sidetext = "%";
+    def->min = 0;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(50));
 
     def = this->add("support_base_opening_width", coFloat);
     def->label = L("Base cut at openings");

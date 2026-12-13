@@ -86,6 +86,7 @@ struct SupportParameters {
         this->base_min_width = object_config.support_base_min_width.value;
         this->base_block_size = object_config.support_base_block_size.value;
         this->base_block_gap = object_config.support_base_block_gap.value;
+        this->base_block_min_size = 0.01 * object_config.support_base_block_min_size.value * this->base_block_size;
         this->base_opening_width = object_config.support_base_opening_width.value;
         bridge_flow_ratio /= object.num_printing_regions();
 
@@ -257,6 +258,8 @@ struct SupportParameters {
     // The base is cut into blocks no wider than base_block_size (0 = off), base_block_gap apart (normal supports).
     coordf_t	base_block_size { 0. };
     coordf_t	base_block_gap { 0. };
+    // No base block or base column narrower than this square (mm; support_base_block_min_size % of base_block_size, 0 = none).
+    coordf_t	base_block_min_size { 0. };
     // Openings of the part up to this width get a base_block_gap wide gap in the base across them (0 = off).
     coordf_t	base_opening_width { 0. };
     // Smaller of the base and interface gaps: the gap all support is trimmed to before the interfaces are carved out of the base.

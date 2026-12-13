@@ -1375,6 +1375,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     // Patched: the support base is cut into separate blocks (0 = off), this far apart.
     ((ConfigOptionFloat,               support_base_block_size))
     ((ConfigOptionFloat,               support_base_block_gap))
+    // Patched: no base block smaller than this share of the block size: merged into a neighbour, or widened.
+    ((ConfigOptionPercent,             support_base_block_min_size))
     // Patched: the support base gets a gap across openings of the part up to this width (0 = off).
     ((ConfigOptionFloat,               support_base_opening_width))
     ((ConfigOptionBool,                support_contact_rectilinear))

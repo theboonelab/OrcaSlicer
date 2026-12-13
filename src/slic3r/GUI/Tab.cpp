@@ -3369,6 +3369,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("support_base_pattern_spacing", "support_settings_advanced#base-pattern-spacing");
         optgroup->append_single_option_line("support_base_block_size", "support_settings_advanced#base-pattern-spacing");
         optgroup->append_single_option_line("support_base_block_gap", "support_settings_advanced#base-pattern-spacing");
+        optgroup->append_single_option_line("support_base_block_min_size", "support_settings_advanced#base-pattern-spacing");
         optgroup->append_single_option_line("support_base_opening_width", "support_settings_advanced#base-pattern-spacing");
         optgroup->append_single_option_line("support_angle", "support_settings_advanced#pattern-angle");
         optgroup->append_single_option_line("support_interface_top_layers", "support_settings_advanced#interface-layers");

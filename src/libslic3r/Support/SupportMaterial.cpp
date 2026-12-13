@@ -876,9 +876,16 @@ static Polygons support_base_opening_bands(const Polygons &part, const Polygons 
 // standing on the raft or on a bottom interface and carrying the interface layers, which stay whole and bridge the
 // gaps. The raft stays whole, and so does the flange on the plate when there is no raft.
 // The grid follows the support pattern angle and divides the footprint of all the base layers evenly: no block is
-// wider than the block size, and the footprint's own edges cut no slivers. A piece smaller than 15 % of a full block
-// would be a thin column of its own: it gets back the stretch of gap it shares the most of with a neighbour and so
-// stays part of that neighbour's block (up to 3 rounds, for a piece that is still too small with its neighbour).
+// wider than the block size, and the footprint's own edges cut no slivers. A piece smaller than the minimum area (a square
+// of support_base_block_min_size % of the block size) would be a thin column of its own: it gets back a stretch of gap
+// it shares with a neighbouring piece and so stays part of that neighbour's block. Pieces pair up: in a round each small
+// piece, in the order of the grid cells it lies in, takes the stretch it shares the most of (within 1 mm, the neighbour
+// earliest in that order), and the two pieces it joins are settled for the round; rounds go on until no small piece has
+// a stretch left to take. Given back all at once (the first build), the pieces of a strip thinner than minimum area /
+// block length all took their gaps back and the strip was never cut, and a thin ring round the part closed again. A
+// stretch counts only when the join can print: both pieces border it over more than a support line width (the sheath
+// runs half a width inside the outline, so a narrower neck prints as two pieces), and it lies between two different
+// pieces (a stretch with one piece on both sides would only close a ring).
 // Opening cuts (support_base_opening_width), with or without the grid: where the part's outline has a gap that a circle
 // of the opening width does not fit through, support inside the part and support outside it meet in that gap and print
 // as one piece, which does not come away without breaking. Such an opening gets a gap of the block gap width across it
@@ -890,7 +897,7 @@ static Polygons support_base_opening_bands(const Polygons &part, const Polygons 
 // wall of the part is thinner than the gap, the band reaches through it; only the band pieces that touch the territory
 // are kept. Rooms go largest first, and a room does not cut where an earlier room's band could reach, so an opening in
 // a thin wall, where two territories overlap, is cut once. A piece smaller than the minimum area (15 % of a square of
-// the opening width when the block size is 0) gets back a stretch of grid gap when one is beside it, on its own side of
+// the opening width when the block size is 0) gets back a stretch of grid gap when one that can join it is beside it, on its own side of
 // the opening cuts only: where a grid gap crosses an opening cut, the gap beyond the cut is not the piece's to get. With
 // only an opening cut beside it, it keeps the cut, or the support inside the part and the support outside it would be one
 // piece again: it gets the cut back on one layer in every 2 mm of height, a tie one layer thick that holds the thin column
@@ -917,10 +924,12 @@ static void cut_support_base_into_blocks(
     Polygons      gaps;
     Polygons      between_x;
     Polygons      between_y;
+    // The grid in the frame of the support pattern: cell index along x of a point = floor((x - cell_lo[0]) / cell_pitch[0]).
+    const double  angle   = double(support_params.base_angle);
+    const bool    rotated = std::abs(angle) > EPSILON;
+    double        cell_lo[2]    { 0., 0. };
+    double        cell_pitch[2] { 1., 1. };
     if (size > 0.) {
-        // The grid is laid out in the frame of the support pattern.
-        const double angle   = double(support_params.base_angle);
-        const bool   rotated = std::abs(angle) > EPSILON;
         BoundingBox  bbox;
         for (const SupportGeneratorLayer *layer : layers)
             if (rotated) {
@@ -931,11 +940,13 @@ static void cut_support_base_into_blocks(
                 bbox.merge(get_extents(layer->polygons));
         const coord_t margin = coord_t(scale_(1.));
         // Gaps at constant x (strips along y), or at constant y.
-        auto strips = [&bbox, size, gap, gap_scaled, margin](const bool along_y) {
+        auto strips = [&bbox, &cell_lo, &cell_pitch, size, gap, gap_scaled, margin](const bool along_y) {
             const coord_t lo     = along_y ? bbox.min.x() : bbox.min.y();
             const coord_t extent = (along_y ? bbox.max.x() : bbox.max.y()) - lo;
             const int     count  = std::max(1, int(std::ceil((double(extent) * SCALING_FACTOR + gap) / (size + gap) - EPSILON)));
             const double  width  = (double(extent) - double(count - 1) * double(gap_scaled)) / double(count);
+            cell_lo[along_y ? 0 : 1]    = double(lo);
+            cell_pitch[along_y ? 0 : 1] = std::max(1., width + double(gap_scaled));
             Polygons      out;
             for (int i = 1; i < count; ++ i) {
                 const coord_t a = lo + coord_t(std::round(double(i) * width + double(i - 1) * double(gap_scaled)));
@@ -968,7 +979,8 @@ static void cut_support_base_into_blocks(
     }
     const bool has_grid = ! gaps.empty();
 
-    const double min_area = 0.15 * sqr(scale_(size > 0. ? size : opening_width));
+    // With blocks: a square of the minimum block size (support_base_block_min_size % of the block size; 0 = none).
+    const double min_area = size > 0. ? sqr(scale_(support_params.base_block_min_size)) : 0.15 * sqr(scale_(opening_width));
     // A stretch of gap beside a piece lies within the gap width of it.
     const float  reach    = float(gap_scaled) + float(scale_(0.02));
     // A stretch given back is grown by this, so no hairline of gap stays between it and the two blocks.
@@ -978,8 +990,32 @@ static void cut_support_base_into_blocks(
     const double   tiny_area   = 0.04 * sqr(scale_(size > 0. ? size : opening_width));
     // Opening cuts: height from one tie of a small piece to the next.
     const coordf_t tie_spacing = 2.;
+    // Grid stretches: how far a probe round a stretch reaches into the pieces beside it, and the length a piece has to
+    // border a stretch along for the join to print (the sheath runs half a line width inside the outline).
+    const float    probe       = float(scale_(0.05));
+    const double   probe_depth = double(probe) - double(hair);
+    const double   join_length = scale_(support_params.support_material_flow.width() + 0.1);
+    const float    half_width  = float(0.5 * support_params.support_material_flow.scaled_width());
+    const double   touch_length = scale_(0.05);
+    // Stretches within this of the longest one beside a piece count as equally long.
+    const double   length_tolerance = scale_(1.);
+    // Without a grid (opening cuts only) the rounds stay as they were.
+    const int      max_rounds = has_grid ? 100 : 3;
+    // Grid cell of a point: (row, column) in the frame of the grid.
+    auto cell_of = [rotated, angle, &cell_lo, &cell_pitch](const Point &p) {
+        double x = double(p.x());
+        double y = double(p.y());
+        if (rotated) {
+            const double c = std::cos(- angle), s = std::sin(- angle);
+            const double rx = c * x - s * y;
+            y = s * x + c * y;
+            x = rx;
+        }
+        return std::make_pair(int(std::floor((y - cell_lo[1]) / cell_pitch[1])), int(std::floor((x - cell_lo[0]) / cell_pitch[0])));
+    };
     tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
-        [&object, &layers, &gaps, &between_x, &between_y, has_grid, opening_width, gap, min_area, tiny_area, tie_spacing, reach, overlap, hair](const tbb::blocked_range<size_t> &range) {
+        [&object, &layers, &gaps, &between_x, &between_y, &cell_of, has_grid, opening_width, gap, min_area, tiny_area, tie_spacing, reach, overlap, hair,
+         probe, probe_depth, join_length, half_width, touch_length, length_tolerance, max_rounds](const tbb::blocked_range<size_t> &range) {
             for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
                 SupportGeneratorLayer &layer    = *layers[idx];
                 const Polygons         original = union_(layer.polygons);
@@ -1019,15 +1055,53 @@ static void cut_support_base_into_blocks(
                 ExPolygons sides;
                 if (has_grid && ! stretches_o.empty())
                     sides = diff_ex(original, bands);
-                for (int round = 0; round < 3; ++ round) {
+                for (int round = 0; round < max_rounds; ++ round) {
                     Polygons given_back;
-                    // Shrunk by a hair, so that pieces touching along a line count as separate pieces.
-                    for (const ExPolygon &piece : offset_ex(blocks, - hair)) {
-                        if (piece.area() >= min_area)
+                    // Shrunk by a hair, so that pieces touching along a line count as separate pieces. With a grid, a piece that
+                    // prints as several (parts joined by a neck narrower than a line, which the sheath does not cross) counts as
+                    // the pieces it prints as, and a fleck that prints as nothing is no piece (as a piece too small to be a
+                    // column it would get the opening cut beside it back and join support inside and outside the part).
+                    ExPolygons pieces;
+                    for (ExPolygon &piece : offset_ex(blocks, - hair)) {
+                        if (has_grid) {
+                            ExPolygons printed = union_ex(opening(to_polygons(piece), half_width));
+                            if (printed.size() != 1) {
+                                append(pieces, std::move(printed));
+                                continue;
+                            }
+                        }
+                        pieces.emplace_back(std::move(piece));
+                    }
+                    std::vector<size_t> small;
+                    for (size_t i = 0; i < pieces.size(); ++ i)
+                        if (pieces[i].area() < min_area)
+                            small.emplace_back(i);
+                    if (small.empty())
+                        break;
+                    std::vector<Polygons>         piece_polygons(pieces.size());
+                    std::vector<BoundingBox>      piece_bboxes(pieces.size());
+                    // Order of the pieces: by the grid cell of their centroid, then by area, so that the same pieces
+                    // pair up from layer to layer.
+                    std::vector<std::tuple<int, int, double>> keys(pieces.size());
+                    for (size_t i = 0; i < pieces.size(); ++ i) {
+                        piece_polygons[i] = to_polygons(pieces[i]);
+                        piece_bboxes[i]   = get_extents(pieces[i]);
+                        if (has_grid) {
+                            const auto cell = cell_of(pieces[i].contour.centroid());
+                            keys[i] = { cell.first, cell.second, pieces[i].area() };
+                        }
+                    }
+                    auto key_less = [&keys](const size_t a, const size_t b) { return keys[a] < keys[b] || (keys[a] == keys[b] && a < b); };
+                    if (has_grid)
+                        std::sort(small.begin(), small.end(), key_less);
+                    std::vector<char> settled(pieces.size(), 0);
+                    for (const size_t i : small) {
+                        if (settled[i])
                             continue;
-                        const Polygons piece_polygons = to_polygons(piece);
-                        const Polygons within         = expand(piece_polygons, reach + hair);
-                        ExPolygons     candidates;
+                        const ExPolygon &piece  = pieces[i];
+                        const Polygons  &piece_own = piece_polygons[i];
+                        const Polygons   within = expand(piece_own, reach + hair);
+                        ExPolygons       candidates;
                         if (sides.empty()) {
                             candidates = intersection_ex(stretches_x, within);
                             append(candidates, intersection_ex(stretches_y, within));
@@ -1035,34 +1109,87 @@ static void cut_support_base_into_blocks(
                             Polygons own;
                             for (const ExPolygon &side : sides) {
                                 Polygons side_polygons = to_polygons(side);
-                                if (! intersection(side_polygons, piece_polygons).empty())
+                                if (! intersection(side_polygons, piece_own).empty())
                                     polygons_append(own, std::move(side_polygons));
                             }
                             const Polygons within_own = intersection(within, own);
                             candidates = intersection_ex(stretches_x, within_own);
                             append(candidates, intersection_ex(stretches_y, within_own));
                         }
-                        // Only an opening cut beside the piece: given back, support inside the part and support outside it
-                        // are one piece again. The piece keeps the cut and gets it back on the tie layers only; a piece
-                        // too small to be a column at all gets it back on every layer.
+                        // Grid stretches that can join the piece to another piece, each with the pieces it borders.
+                        const ExPolygon    *best          = nullptr;
+                        std::vector<size_t> best_touched;
+                        bool                any_joining   = false;
+                        if (! candidates.empty()) {
+                            struct Option { const ExPolygon *stretch; double length; size_t neighbour; std::vector<size_t> touched; };
+                            std::vector<Option> options;
+                            for (const ExPolygon &candidate : candidates) {
+                                const Polygons    probed = expand(to_polygons(candidate), probe);
+                                const BoundingBox probed_bbox = get_extents(probed);
+                                const double      length = area(intersection(probed, piece_own)) / probe_depth;
+                                if (length < join_length)
+                                    continue;
+                                double              far_length = 0.;
+                                size_t              neighbour  = size_t(-1);
+                                std::vector<size_t> touched;
+                                for (size_t j = 0; j < pieces.size(); ++ j) {
+                                    if (j == i || ! probed_bbox.overlap(piece_bboxes[j]))
+                                        continue;
+                                    const double l = area(intersection(probed, piece_polygons[j])) / probe_depth;
+                                    if (l > touch_length)
+                                        touched.emplace_back(j);
+                                    if (l > far_length) {
+                                        far_length = l;
+                                        neighbour  = j;
+                                    }
+                                }
+                                // A stretch with this piece on both sides would only close a ring.
+                                if (far_length < join_length)
+                                    continue;
+                                any_joining = true;
+                                if (std::any_of(touched.begin(), touched.end(), [&settled](const size_t j) { return settled[j] != 0; }))
+                                    continue;
+                                options.push_back({ &candidate, length, neighbour, std::move(touched) });
+                            }
+                            double longest = 0.;
+                            for (const Option &option : options)
+                                longest = std::max(longest, option.length);
+                            const Option *chosen = nullptr;
+                            for (const Option &option : options)
+                                if (option.length >= longest - length_tolerance && (chosen == nullptr || key_less(option.neighbour, chosen->neighbour)))
+                                    chosen = &option;
+                            if (chosen != nullptr) {
+                                best         = chosen->stretch;
+                                best_touched = chosen->touched;
+                            }
+                        }
+                        // Only an opening cut beside the piece (no stretch of grid gap that joins it to another piece): given
+                        // back, support inside the part and support outside it are one piece again. The piece keeps the cut
+                        // and gets it back on the tie layers only; a piece too small to be a column at all gets it back on
+                        // every layer.
                         bool opening_stretch = false;
-                        if (candidates.empty() && ! stretches_o.empty() && (tie_layer || piece.area() < tiny_area)) {
-                            candidates      = intersection_ex(stretches_o, within);
+                        if (best == nullptr && ! any_joining && ! stretches_o.empty() && (tie_layer || piece.area() < tiny_area)) {
+                            double best_area = 0.;
+                            candidates = intersection_ex(stretches_o, within);
+                            for (const ExPolygon &candidate : candidates)
+                                if (const double candidate_area = candidate.area(); candidate_area > best_area) {
+                                    best_area = candidate_area;
+                                    best      = &candidate;
+                                }
                             opening_stretch = true;
                         }
-                        const ExPolygon *best      = nullptr;
-                        double           best_area = 0.;
-                        for (const ExPolygon &candidate : candidates)
-                            if (const double area = candidate.area(); area > best_area) {
-                                best_area = area;
-                                best      = &candidate;
-                            }
                         if (best != nullptr) {
                             Polygons grown = expand(to_polygons(*best), overlap);
                             // A stretch of grid gap grows into the two blocks beside it, not into an opening cut it ends at.
                             if (! opening_stretch && ! sides.empty())
                                 grown = diff(grown, bands);
                             polygons_append(given_back, std::move(grown));
+                            if (! opening_stretch) {
+                                // Joined: both pieces are settled for this round.
+                                settled[i] = 1;
+                                for (const size_t j : best_touched)
+                                    settled[j] = 1;
+                            }
                         }
                     }
                     if (given_back.empty())
@@ -1077,6 +1204,277 @@ static void cut_support_base_into_blocks(
                 layer.polygons = std::move(blocks);
             }
         });
+}
+
+// Orca patch: base block minimum size, widening (support_base_block_min_size).
+// The cut leaves no block under the minimum where a neighbour can take it in, but a support column can be thinner than
+// that before any cut (2026-12-12, Body95, blocks 6: two free-standing columns of 1.3 x 2.1 mm, 1.1-1.4 mm2, 50 layers tall
+// on the raft, made by stock Orca). Each island of a base layer above the raft (above the plate layer without a raft) that
+// is under the minimum area as it prints (a neck narrower than a support line splits an island) is grown in steps of
+// 0.1 mm until it reaches it, by at most the minimum size, only where:
+// - it is no nearer the part than the base keeps (the base trim, object_trimming_polygons() with the base gap) and is
+//   outside the painted blocker zones, on this layer and on every layer below: what is added on a layer is added on every
+//   intermediate layer below it as well, down to the raft (the raft is laid out from the widened bases) or the plate, or
+//   down to a layer that has base under all of it already (Body95, layer 63: the small end of a thin strip standing on a
+//   large island), so nothing added hangs in the air or stands on the part;
+// - no part is above it within the top interface stack and the top Z distance: no base filament right under the part
+//   without the interface between;
+// - it keeps the block gap from the other base islands, on this layer and the layers below, that are not under the
+//   minimum themselves, and does not overlap interface or contact support on those layers (Body95: the columns' top
+//   layers stand against a bottom interface stack on the part; kept the block gap from it, they had no room at all).
+// Left as they are: islands standing on the part (part below more than half of them on a lower layer: they start on a
+// bottom contact).
+// What the growth pushes into spaces narrower than a support line is taken off again. Layers go top down, so a column is
+// widened at its top and the layers below take over the widened footprint.
+template<typename BaseTrimming>
+static void widen_small_support_columns(
+    const PrintObject &object, const SupportParameters &support_params, const bool has_raft, const coordf_t raft_contact_top_z,
+    const coordf_t top_stack_height, const std::vector<Polygons> &blocked, BaseTrimming &&base_trimming,
+    SupportGeneratorLayersPtr &intermediate_layers, std::initializer_list<const SupportGeneratorLayersPtr*> other_lists)
+{
+    const coordf_t min_size = support_params.base_block_min_size;
+    if (support_params.base_block_size <= 0. || min_size <= 0.)
+        return;
+    const double min_area = sqr(scale_(min_size));
+    // Islands as they print: the sheath runs half a line width inside the outline, so a neck narrower than a line splits
+    // an island in two (Body95: a column's top layers are the tip of a large island, joined to it by such a neck).
+    const float  half_line = float(0.5 * support_params.support_material_flow.scaled_width());
+    auto printed_islands = [half_line](const Polygons &polygons) { return union_ex(opening(polygons, half_line)); };
+    SupportGeneratorLayersPtr base;
+    for (SupportGeneratorLayer *layer : intermediate_layers)
+        if (layer != nullptr)
+            base.emplace_back(layer);
+    std::stable_sort(base.begin(), base.end(), [](const SupportGeneratorLayer *l, const SupportGeneratorLayer *r) { return l->print_z < r->print_z; });
+    // The layers the blocks cut.
+    auto checked = [has_raft, raft_contact_top_z](const SupportGeneratorLayer &layer) {
+        return has_raft ? layer.print_z > raft_contact_top_z + EPSILON : layer.bottom_z > EPSILON;
+    };
+    // Nothing under the minimum: nothing to do.
+    std::vector<BoundingBox> small_boxes(base.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, base.size()),
+        [&base, &small_boxes, &checked, &printed_islands, min_area](const tbb::blocked_range<size_t> &range) {
+            for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
+                const SupportGeneratorLayer &layer = *base[idx];
+                if (layer.polygons.empty() || ! checked(layer))
+                    continue;
+                for (const ExPolygon &island : printed_islands(layer.polygons))
+                    if (island.area() < min_area)
+                        small_boxes[idx].merge(get_extents(island));
+            }
+        });
+    BoundingBox roi;
+    for (const BoundingBox &box : small_boxes)
+        if (box.defined)
+            roi.merge(box);
+    if (! roi.defined)
+        return;
+    const coordf_t gap        = support_params.base_block_gap;
+    const float    gap_scaled = float(scale_(gap));
+    // Everything that matters to a column lies within this of it.
+    const coord_t  reach      = coord_t(scale_(min_size + gap + 0.5));
+    roi.offset(reach + coord_t(scale_(1.)));
+
+    // Per base layer, within the region of interest: where the base may not be (base trim, blocker zones), the part, the
+    // other support (interface, contacts) and the islands of all support.
+    const auto object_layers = object.layers();
+    auto object_layers_in = [&object_layers](const coordf_t bottom_z, const coordf_t print_z) {
+        auto begin = std::partition_point(object_layers.begin(), object_layers.end(),
+            [bottom_z](const Layer *object_layer) { return object_layer->print_z <= bottom_z + EPSILON; });
+        auto end = begin;
+        while (end != object_layers.end() && (*end)->bottom_z() < print_z - EPSILON)
+            ++ end;
+        return std::make_pair(begin, end);
+    };
+    struct Islands {
+        // As they print.
+        ExPolygons               islands;
+        std::vector<double>      areas;
+        std::vector<BoundingBox> boxes;
+        // Reaches the edge of the region of interest: its area there says nothing.
+        std::vector<char>        cut_off;
+    };
+    auto islands_of = [&printed_islands](const Polygons &polygons, const BoundingBox &clip) {
+        Islands out;
+        out.islands = printed_islands(ClipperUtils::clip_clipper_polygons_with_subject_bbox(polygons, clip));
+        BoundingBox inner = clip;
+        inner.offset(- coord_t(scale_(0.01)));
+        for (const ExPolygon &island : out.islands) {
+            out.areas.emplace_back(island.area());
+            out.boxes.emplace_back(get_extents(island));
+            out.cut_off.emplace_back(! inner.contains(out.boxes.back()));
+        }
+        return out;
+    };
+    std::vector<Polygons> forbidden(base.size());
+    std::vector<Polygons> part(base.size());
+    std::vector<Polygons> others(base.size());
+    std::vector<Islands>  islands(base.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, base.size()),
+        [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
+                const SupportGeneratorLayer &layer = *base[idx];
+                if (layer.print_z > raft_contact_top_z + EPSILON || ! has_raft)
+                    forbidden[idx] = ClipperUtils::clip_clipper_polygons_with_subject_bbox(base_trimming(layer), roi);
+                const auto [begin, end] = object_layers_in(layer.bottom_z, layer.print_z);
+                for (auto it = begin; it != end; ++ it) {
+                    polygons_append(part[idx], ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons((*it)->lslices), roi));
+                    if (const size_t object_idx = size_t(it - object_layers.begin()); object_idx < blocked.size() && ! blocked[object_idx].empty())
+                        polygons_append(forbidden[idx], ClipperUtils::clip_clipper_polygons_with_subject_bbox(blocked[object_idx], roi));
+                }
+                for (const SupportGeneratorLayersPtr *list : other_lists)
+                    for (const SupportGeneratorLayer *other : *list)
+                        if (other != nullptr && ! other->polygons.empty() &&
+                            other->bottom_z < layer.print_z - EPSILON && other->print_z > layer.bottom_z + EPSILON)
+                            polygons_append(others[idx], ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, roi));
+                if (! others[idx].empty())
+                    others[idx] = union_(others[idx]);
+                islands[idx] = islands_of(layer.polygons, roi);
+            }
+        });
+    // Bottom up: forbidden on this layer or any layer below; part on any layer below.
+    std::vector<Polygons> part_below(base.size());
+    for (size_t idx = 1; idx < base.size(); ++ idx) {
+        if (! forbidden[idx - 1].empty())
+            forbidden[idx] = union_(forbidden[idx], forbidden[idx - 1]);
+        part_below[idx] = part[idx - 1].empty() ? part_below[idx - 1] :
+                          part_below[idx - 1].empty() ? union_(part[idx - 1]) : union_(part_below[idx - 1], part[idx - 1]);
+    }
+
+    const float  step      = float(scale_(0.1));
+    const int    max_steps = int(std::ceil(min_size / 0.1 - EPSILON));
+    const float  thin      = float(scale_(0.5 * support_params.support_material_flow.width()));
+    const double no_gain   = sqr(scale_(0.01));
+    size_t       widened = 0, short_of_room = 0, on_part = 0;
+    // What was added on the layers above, added on every layer below.
+    Polygons     carry;
+    for (size_t idx = base.size(); idx -- > 0;) {
+        SupportGeneratorLayer &layer = *base[idx];
+        if (! carry.empty()) {
+            Polygons merged = union_(layer.polygons, carry);
+            // Where a patch comes nearer the base of this layer than the block gap without joining it, the slit between them
+            // would cut slivers off both (Body81, blocks 10: a 1.2 x 1.3 mm column on 30 layers): closed, where the base may
+            // be on this layer and below and with no part above within the interface stack, and carried down with the patch.
+            Polygons fill = intersection(diff(closing(merged, 0.5f * gap_scaled), merged), expand(carry, gap_scaled));
+            if (! fill.empty() && ! forbidden[idx].empty())
+                fill = diff(fill, forbidden[idx]);
+            if (! fill.empty()) {
+                Polygons above;
+                const auto [begin, end] = object_layers_in(layer.print_z, layer.print_z + top_stack_height);
+                for (auto it = begin; it != end; ++ it)
+                    polygons_append(above, to_polygons((*it)->lslices));
+                if (! above.empty())
+                    fill = diff(fill, expand(union_(above), float(scale_(support_params.gap_xy))));
+            }
+            if (! fill.empty()) {
+                merged = union_(merged, fill);
+                carry  = union_(carry, fill);
+            }
+            // A patch added above that this layer has base under all over stands on it and goes no further down. Others go
+            // on whole: cut back to what is not under them yet, a column narrower below would leave slivers inside them.
+            Polygons carried;
+            for (ExPolygon &patch : union_ex(carry))
+                if (area(diff(to_polygons(patch), layer.polygons)) > sqr(scale_(0.1)))
+                    polygons_append(carried, to_polygons(std::move(patch)));
+            layer.polygons = std::move(merged);
+            carry          = std::move(carried);
+        }
+        if (layer.polygons.empty() || ! checked(layer))
+            continue;
+        const ExPolygons layer_islands = printed_islands(layer.polygons);
+        if (std::none_of(layer_islands.begin(), layer_islands.end(), [min_area](const ExPolygon &island) { return island.area() < min_area; }))
+            continue;
+        // The part above, within the top interface stack and the top Z distance.
+        Polygons above;
+        {
+            const auto [begin, end] = object_layers_in(layer.print_z, layer.print_z + top_stack_height);
+            for (auto it = begin; it != end; ++ it)
+                polygons_append(above, ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons((*it)->lslices), roi));
+            if (! above.empty())
+                above = expand(union_(above), float(scale_(support_params.gap_xy)));
+        }
+        Polygons added;
+        for (const ExPolygon &island : layer_islands) {
+            const double island_area = island.area();
+            if (island_area >= min_area)
+                continue;
+            const Polygons own     = to_polygons(island);
+            BoundingBox    own_box = get_extents(own);
+            if (! roi.contains(own_box))
+                continue;
+            // Mostly over the part: it starts on a bottom contact. (Body95: the columns' top layers reach a little over a
+            // ledge of the part beside them.)
+            if (! part_below[idx].empty() && area(intersection(own, part_below[idx])) > 0.5 * island_area) {
+                ++ on_part;
+                continue;
+            }
+            BoundingBox reach_box = own_box;
+            reach_box.offset(reach);
+            Polygons blocked_here = ClipperUtils::clip_clipper_polygons_with_subject_bbox(forbidden[idx], reach_box);
+            polygons_append(blocked_here, ClipperUtils::clip_clipper_polygons_with_subject_bbox(above, reach_box));
+            // Other base islands not under the minimum, on this layer as it is now and on the layers below.
+            Polygons obstacles;
+            auto add_obstacles = [&obstacles, &own, &own_box, &reach_box, min_area](const Islands &candidates) {
+                for (size_t i = 0; i < candidates.islands.size(); ++ i) {
+                    if (! candidates.boxes[i].overlap(reach_box) || (candidates.areas[i] < min_area && ! candidates.cut_off[i]))
+                        continue;
+                    const Polygons other = to_polygons(candidates.islands[i]);
+                    // The column's own island.
+                    if (candidates.boxes[i].overlap(own_box) && ! intersection(other, own).empty())
+                        continue;
+                    polygons_append(obstacles, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other, reach_box));
+                }
+            };
+            {
+                Polygons now = layer.polygons;
+                polygons_append(now, added);
+                BoundingBox clip = reach_box;
+                clip.offset(reach);
+                add_obstacles(islands_of(now, clip));
+            }
+            for (size_t below = idx; below -- > 0;)
+                add_obstacles(islands[below]);
+            if (! obstacles.empty())
+                polygons_append(blocked_here, expand(union_(obstacles), gap_scaled));
+            // Interface and contact support (not the raft contact, a top contact under the whole part): no overlap. The block
+            // gap is between base blocks; base against interface filament is how every column stands.
+            for (size_t below = 0; below <= idx; ++ below)
+                if (checked(*base[below]))
+                    polygons_append(blocked_here, ClipperUtils::clip_clipper_polygons_with_subject_bbox(others[below], reach_box));
+            blocked_here = union_(blocked_here);
+            // Grow.
+            Polygons grown      = own;
+            double   grown_area = island_area;
+            for (int i = 0; i < max_steps && grown_area < min_area; ++ i) {
+                Polygons next = union_(own, opening(diff(expand(grown, step), blocked_here), thin));
+                Polygons connected;
+                for (ExPolygon &piece : union_ex(next)) {
+                    Polygons piece_polygons = to_polygons(std::move(piece));
+                    if (! intersection(piece_polygons, own).empty())
+                        polygons_append(connected, std::move(piece_polygons));
+                }
+                const double connected_area = area(connected);
+                if (connected_area < grown_area + no_gain)
+                    break;
+                grown      = std::move(connected);
+                grown_area = connected_area;
+            }
+            if (grown_area < min_area)
+                ++ short_of_room;
+            if (grown_area <= island_area + no_gain)
+                continue;
+            ++ widened;
+            // The whole widened column goes down, the island's own footprint too where the layers below may have base: a
+            // column narrower below would otherwise stand inside the added ring as a thin piece of its own.
+            polygons_append(added, idx > 0 && ! forbidden[idx - 1].empty() ? diff(grown, forbidden[idx - 1]) : grown);
+        }
+        if (! added.empty()) {
+            added          = union_(added);
+            layer.polygons = union_(layer.polygons, added);
+            carry          = carry.empty() ? added : union_(carry, added);
+        }
+    }
+    BOOST_LOG_TRIVIAL(info) << "Support generator - Base block minimum size: " << widened << " columns widened, " << short_of_room <<
+        " short of room, " << on_part << " left standing on the part";
 }
 
 void PrintObjectSupportMaterial::generate(PrintObject &object)
@@ -1214,7 +1612,8 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     std::vector<Polygons> blockers = support_blockers_per_object_layer(object);
     // Before the next step, which then takes what the cut leaves with nothing above it. The zones are computed a second
     // time here (top_contact_layers() blocked the overhangs with them); sharing them would take a member.
-    if (const std::vector<Polygons> blocked = support_blocked_zones(object, support_blocked_zone_clearance(m_support_params)); ! blocked.empty()) {
+    const std::vector<Polygons> blocked = support_blocked_zones(object, support_blocked_zone_clearance(m_support_params));
+    if (! blocked.empty()) {
         BOOST_LOG_TRIVIAL(info) << "Support generator - Clearing support from painted support blockers";
         const coordf_t interface_width = m_support_params.support_material_interface_flow.width();
         trim_support_layers_by_blocked_zones(object, blocked, m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0.,
@@ -1230,6 +1629,25 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
             { &interface_layers, &base_interface_layers, &intermediate_layers }, { &top_contacts }, blockers);
         drop_bottom_contacts_without_support_above(object, m_support_params, bottom_contacts,
             { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts }, blockers);
+    }
+
+    // Before the raft, which is then laid out from the widened column bases.
+    if (m_support_params.base_block_size > 0. && m_support_params.base_block_min_size > 0.) {
+        BOOST_LOG_TRIVIAL(info) << "Support generator - Widening support columns under the base block minimum size";
+        // The clearance the base keeps from the part (the base trim above, or the trim to the smaller gap).
+        const bool     base_gap_larger = m_support_params.gap_xy > m_support_params.gap_xy_interface + EPSILON;
+        const coordf_t edge_extra      = std::max(0., 0.5 * (m_support_params.support_material_flow.width() -
+            std::min(m_support_params.support_material_flow.spacing(), m_support_params.support_material_interface_flow.spacing())));
+        const float        trim_gap   = float(scale_(base_gap_larger ? m_support_params.gap_xy + edge_extra : m_support_params.gap_xy_min()));
+        const SharpTailGap sharp_tail = base_gap_larger ? SharpTailGap::AtLeast : this->interface_sharp_tail_gap();
+        auto base_trimming = [this, &object, trim_gap, sharp_tail](const SupportGeneratorLayer &layer) {
+            size_t idx_object_layer_overlapping = size_t(-1);
+            return this->object_trimming_polygons(object, layer, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support,
+                trim_gap, idx_object_layer_overlapping, sharp_tail);
+        };
+        widen_small_support_columns(object, m_support_params, m_slicing_params.has_raft(), m_slicing_params.raft_contact_top_z,
+            m_slicing_params.gap_support_object + double(m_support_params.num_top_interface_layers) * max_object_layer_height,
+            blocked, base_trimming, intermediate_layers, { &top_contacts, &bottom_contacts, &interface_layers, &base_interface_layers });
     }
 
     BOOST_LOG_TRIVIAL(info) << "Support generator - Creating raft";
