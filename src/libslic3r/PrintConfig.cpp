@@ -7487,13 +7487,27 @@ void PrintConfigDef::init_fff_params()
     def = this->add("support_base_block_gap", coFloat);
     def->label = L("Base block gap");
     def->category = L("Support");
-    def->tooltip = L("Width of the gap left between neighboring support base blocks. Too small and the blocks fuse together. "
-                     "Used only when Base block size is above zero. Normal supports only.");
+    def->tooltip = L("Width of the gap left between neighboring support base blocks, and across openings of the part. Too small "
+                     "and the pieces fuse together. Used only when Base block size or Base cut at openings is above zero. "
+                     "Normal supports only.");
     def->sidetext = L("mm");
     def->min = 0;
     def->max = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.6));
+
+    def = this->add("support_base_opening_width", coFloat);
+    def->label = L("Base cut at openings");
+    def->category = L("Support");
+    def->tooltip = L("Openings in the part up to this width get a gap in the support base across them, so that support inside "
+                     "the part and support outside it print as separate pieces that break away separately. An opening counts "
+                     "when a circle of this diameter does not fit through it. The gap is as wide as Base block gap. 0 = off. "
+                     "Works with or without Base block size. Normal supports only.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 1000;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
 
     def = this->add("support_contact_rectilinear", coBool);
     def->label = L("Rectilinear only on support contact");

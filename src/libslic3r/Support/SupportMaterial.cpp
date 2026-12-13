@@ -805,6 +805,68 @@ static void drop_support_islands_without_support_above(
     }
 }
 
+// Opening cuts of one base layer (see cut_support_base_into_blocks()): the bands across the openings of the part, the union
+// of the object slices beside the layer, near the layer's support (original).
+static Polygons support_base_opening_bands(const Polygons &part, const Polygons &original, const coordf_t width, const coordf_t gap)
+{
+    // Round offsets, with arcs within 0.03 mm.
+    const double arc_tolerance = scale_(0.03);
+    const float  r             = float(scale_(0.5 * width));
+    const float  g             = float(scale_(gap));
+    const float  d             = float(scale_(0.3 * width));
+    const float  touch         = float(scale_(0.02));
+    BoundingBox  bbox          = get_extents(original);
+    bbox.merge(get_extents(part));
+    const Polygons domain { bbox.inflated(scale_(width + gap + 1.)).polygon() };
+    const Polygons free_space = diff(domain, part);
+    // Where the centre of the circle can be.
+    const ExPolygons rooms = diff_ex(domain, offset(part, r, jtRound, arc_tolerance));
+    if (rooms.empty())
+        return {};
+    std::vector<double> areas;
+    areas.reserve(rooms.size());
+    for (const ExPolygon &room : rooms)
+        areas.emplace_back(room.area());
+    std::vector<size_t> order(rooms.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&areas](const size_t a, const size_t b) { return areas[a] > areas[b]; });
+
+    Polygons bands;
+    // Union of the band reach of the rooms done so far.
+    Polygons done;
+    for (const size_t idx : order) {
+        const ExPolygon &room       = rooms[idx];
+        Polygons         band_reach = offset(room, r + g, jtRound, arc_tolerance);
+        if (intersection(band_reach, original).empty())
+            continue;
+        const Polygons territory = offset(room, r, jtRound, arc_tolerance);
+        const Polygons deep      = offset(room, r + d, jtRound, arc_tolerance);
+        for (const ExPolygon &behind : diff_ex(free_space, territory)) {
+            const Polygons behind_polygons = to_polygons(behind);
+            const Polygons band            = intersection(behind_polygons, band_reach);
+            if (band.empty() || intersection(band, original).empty())
+                continue;
+            // Nothing deeper than d behind the edge: a concave corner or a dimple, not an opening.
+            if (diff(behind_polygons, deep).empty())
+                continue;
+            // Band pieces on the far side of a wall thinner than the gap do not touch the territory.
+            Polygons kept;
+            for (const ExPolygon &piece : union_ex(band)) {
+                Polygons piece_polygons = to_polygons(piece);
+                if (! intersection(expand(piece_polygons, touch, jtRound, arc_tolerance), territory).empty())
+                    polygons_append(kept, std::move(piece_polygons));
+            }
+            if (kept.empty())
+                continue;
+            if (! done.empty())
+                kept = diff(kept, done);
+            polygons_append(bands, std::move(kept));
+        }
+        done = done.empty() ? std::move(band_reach) : union_(done, band_reach);
+    }
+    return bands;
+}
+
 // Orca patch: support base blocks (support_base_block_size, support_base_block_gap).
 // Stock fills each base layer as one lattice with one wall loop round each island, so the base filament prints as a
 // single piece, a closed shell round the part wherever support surrounds it, which only comes off by breaking it
@@ -817,13 +879,31 @@ static void drop_support_islands_without_support_above(
 // wider than the block size, and the footprint's own edges cut no slivers. A piece smaller than 15 % of a full block
 // would be a thin column of its own: it gets back the stretch of gap it shares the most of with a neighbour and so
 // stays part of that neighbour's block (up to 3 rounds, for a piece that is still too small with its neighbour).
+// Opening cuts (support_base_opening_width), with or without the grid: where the part's outline has a gap that a circle
+// of the opening width does not fit through, support inside the part and support outside it meet in that gap and print
+// as one piece, which does not come away without breaking. Such an opening gets a gap of the block gap width across it
+// on every base layer, following the part's slices beside that layer. The places the circle's centre can reach split
+// into rooms; a room's territory is all the circle covers from there. Free space behind the territory's edge lies on
+// the far side of an opening, and so does a pocket reaching deeper than 0.3 of the opening width behind such a gap.
+// The gap goes in a band of the gap width just behind the territory's edge. Free space nowhere deeper than 0.3 of the
+// opening width behind the edge is a concave corner of the part or a dimple, not an opening, and gets no cut. Where a
+// wall of the part is thinner than the gap, the band reaches through it; only the band pieces that touch the territory
+// are kept. Rooms go largest first, and a room does not cut where an earlier room's band could reach, so an opening in
+// a thin wall, where two territories overlap, is cut once. A piece smaller than the minimum area (15 % of a square of
+// the opening width when the block size is 0) gets back a stretch of grid gap when one is beside it, on its own side of
+// the opening cuts only: where a grid gap crosses an opening cut, the gap beyond the cut is not the piece's to get. With
+// only an opening cut beside it, it keeps the cut, or the support inside the part and the support outside it would be one
+// piece again: it gets the cut back on one layer in every 2 mm of height, a tie one layer thick that holds the thin column
+// steady while printing and snaps when the pieces are pulled apart. A piece under 4 % of that square is no column at
+// all and gets the cut back on every layer.
 static void cut_support_base_into_blocks(
-    const SupportParameters &support_params, const bool has_raft, const coordf_t raft_contact_top_z,
+    const PrintObject &object, const SupportParameters &support_params, const bool has_raft, const coordf_t raft_contact_top_z,
     SupportGeneratorLayersPtr &intermediate_layers)
 {
-    const coordf_t size = support_params.base_block_size;
-    const coordf_t gap  = support_params.base_block_gap;
-    if (size <= 0. || gap <= 0.)
+    const coordf_t size          = support_params.base_block_size;
+    const coordf_t gap           = support_params.base_block_gap;
+    const coordf_t opening_width = support_params.base_opening_width;
+    if (gap <= 0. || (size <= 0. && opening_width <= 0.))
         return;
     SupportGeneratorLayersPtr layers;
     for (SupportGeneratorLayer *layer : intermediate_layers)
@@ -833,80 +913,143 @@ static void cut_support_base_into_blocks(
     if (layers.empty())
         return;
 
-    // The grid is laid out in the frame of the support pattern.
-    const double angle   = double(support_params.base_angle);
-    const bool   rotated = std::abs(angle) > EPSILON;
-    BoundingBox  bbox;
-    for (const SupportGeneratorLayer *layer : layers)
-        if (rotated) {
-            Polygons polygons = layer->polygons;
-            polygons_rotate(polygons, - angle);
-            bbox.merge(get_extents(polygons));
-        } else
-            bbox.merge(get_extents(layer->polygons));
     const coord_t gap_scaled = coord_t(scale_(gap));
-    const coord_t margin     = coord_t(scale_(1.));
-    // Gaps at constant x (strips along y), or at constant y.
-    auto strips = [&bbox, size, gap, gap_scaled, margin](const bool along_y) {
-        const coord_t lo     = along_y ? bbox.min.x() : bbox.min.y();
-        const coord_t extent = (along_y ? bbox.max.x() : bbox.max.y()) - lo;
-        const int     count  = std::max(1, int(std::ceil((double(extent) * SCALING_FACTOR + gap) / (size + gap) - EPSILON)));
-        const double  width  = (double(extent) - double(count - 1) * double(gap_scaled)) / double(count);
-        Polygons      out;
-        for (int i = 1; i < count; ++ i) {
-            const coord_t a = lo + coord_t(std::round(double(i) * width + double(i - 1) * double(gap_scaled)));
-            const coord_t b = a + gap_scaled;
-            if (along_y)
-                out.emplace_back(Polygon{ Point(a, bbox.min.y() - margin), Point(b, bbox.min.y() - margin),
-                                          Point(b, bbox.max.y() + margin), Point(a, bbox.max.y() + margin) });
-            else
-                out.emplace_back(Polygon{ Point(bbox.min.x() - margin, a), Point(bbox.max.x() + margin, a),
-                                          Point(bbox.max.x() + margin, b), Point(bbox.min.x() - margin, b) });
+    Polygons      gaps;
+    Polygons      between_x;
+    Polygons      between_y;
+    if (size > 0.) {
+        // The grid is laid out in the frame of the support pattern.
+        const double angle   = double(support_params.base_angle);
+        const bool   rotated = std::abs(angle) > EPSILON;
+        BoundingBox  bbox;
+        for (const SupportGeneratorLayer *layer : layers)
+            if (rotated) {
+                Polygons polygons = layer->polygons;
+                polygons_rotate(polygons, - angle);
+                bbox.merge(get_extents(polygons));
+            } else
+                bbox.merge(get_extents(layer->polygons));
+        const coord_t margin = coord_t(scale_(1.));
+        // Gaps at constant x (strips along y), or at constant y.
+        auto strips = [&bbox, size, gap, gap_scaled, margin](const bool along_y) {
+            const coord_t lo     = along_y ? bbox.min.x() : bbox.min.y();
+            const coord_t extent = (along_y ? bbox.max.x() : bbox.max.y()) - lo;
+            const int     count  = std::max(1, int(std::ceil((double(extent) * SCALING_FACTOR + gap) / (size + gap) - EPSILON)));
+            const double  width  = (double(extent) - double(count - 1) * double(gap_scaled)) / double(count);
+            Polygons      out;
+            for (int i = 1; i < count; ++ i) {
+                const coord_t a = lo + coord_t(std::round(double(i) * width + double(i - 1) * double(gap_scaled)));
+                const coord_t b = a + gap_scaled;
+                if (along_y)
+                    out.emplace_back(Polygon{ Point(a, bbox.min.y() - margin), Point(b, bbox.min.y() - margin),
+                                              Point(b, bbox.max.y() + margin), Point(a, bbox.max.y() + margin) });
+                else
+                    out.emplace_back(Polygon{ Point(bbox.min.x() - margin, a), Point(bbox.max.x() + margin, a),
+                                              Point(bbox.max.x() + margin, b), Point(bbox.min.x() - margin, b) });
+            }
+            return out;
+        };
+        const Polygons strips_x = strips(true);
+        const Polygons strips_y = strips(false);
+        if (strips_x.empty() && strips_y.empty()) {
+            if (opening_width <= 0.)
+                return;
+        } else {
+            gaps = union_(strips_x, strips_y);
+            // Stretches of gap between two blocks: without the crossings, so that a stretch borders one block on each side.
+            between_x = diff(strips_x, strips_y);
+            between_y = diff(strips_y, strips_x);
+            if (rotated) {
+                polygons_rotate(gaps, angle);
+                polygons_rotate(between_x, angle);
+                polygons_rotate(between_y, angle);
+            }
         }
-        return out;
-    };
-    const Polygons strips_x = strips(true);
-    const Polygons strips_y = strips(false);
-    if (strips_x.empty() && strips_y.empty())
-        return;
-    Polygons gaps = union_(strips_x, strips_y);
-    // Stretches of gap between two blocks: without the crossings, so that a stretch borders one block on each side.
-    Polygons between_x = diff(strips_x, strips_y);
-    Polygons between_y = diff(strips_y, strips_x);
-    if (rotated) {
-        polygons_rotate(gaps, angle);
-        polygons_rotate(between_x, angle);
-        polygons_rotate(between_y, angle);
     }
+    const bool has_grid = ! gaps.empty();
 
-    const double min_area = 0.15 * sqr(scale_(size));
+    const double min_area = 0.15 * sqr(scale_(size > 0. ? size : opening_width));
     // A stretch of gap beside a piece lies within the gap width of it.
     const float  reach    = float(gap_scaled) + float(scale_(0.02));
     // A stretch given back is grown by this, so no hairline of gap stays between it and the two blocks.
     const float  overlap  = float(scale_(0.01));
     const float  hair     = float(scale_(0.005));
+    // Opening cuts: a piece under this area is no column at all and always gets its cut back.
+    const double   tiny_area   = 0.04 * sqr(scale_(size > 0. ? size : opening_width));
+    // Opening cuts: height from one tie of a small piece to the next.
+    const coordf_t tie_spacing = 2.;
     tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
-        [&layers, &gaps, &between_x, &between_y, min_area, reach, overlap, hair](const tbb::blocked_range<size_t> &range) {
+        [&object, &layers, &gaps, &between_x, &between_y, has_grid, opening_width, gap, min_area, tiny_area, tie_spacing, reach, overlap, hair](const tbb::blocked_range<size_t> &range) {
             for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
                 SupportGeneratorLayer &layer    = *layers[idx];
                 const Polygons         original = union_(layer.polygons);
-                Polygons stretches_x = intersection(between_x, original);
-                Polygons stretches_y = intersection(between_y, original);
-                if (stretches_x.empty() && stretches_y.empty())
+                // The one layer in every tie_spacing of height that holds a multiple of it.
+                const bool             tie_layer = std::floor((layer.print_z + EPSILON) / tie_spacing) != std::floor((layer.bottom_z + EPSILON) / tie_spacing);
+                Polygons stretches_x;
+                Polygons stretches_y;
+                if (has_grid) {
+                    stretches_x = intersection(between_x, original);
+                    stretches_y = intersection(between_y, original);
+                }
+                Polygons bands;
+                if (opening_width > 0.) {
+                    // The part beside this layer: the slices of every object layer overlapping it in z (object layers by print_z).
+                    const auto object_layers = object.layers();
+                    auto       it            = std::partition_point(object_layers.begin(), object_layers.end(),
+                        [&layer](const Layer *object_layer) { return object_layer->print_z <= layer.bottom_z + EPSILON; });
+                    Polygons part;
+                    for (; it != object_layers.end() && (*it)->print_z - (*it)->height < layer.print_z - EPSILON; ++ it)
+                        polygons_append(part, to_polygons((*it)->lslices));
+                    if (! part.empty())
+                        bands = support_base_opening_bands(union_(part), original, opening_width, gap);
+                }
+                // Stretches of opening cut.
+                Polygons stretches_o;
+                if (! bands.empty())
+                    stretches_o = intersection(bands, original);
+                if (stretches_x.empty() && stretches_y.empty() && stretches_o.empty())
                     continue;
                 // Cut with the whole strips, which run past the layer's outline: cut with the strips clipped to the outline,
                 // two blocks stay one polygon wherever a gap leaves the outline, joined by a seam of no width.
-                Polygons cut    = gaps;
+                Polygons cut    = bands.empty() ? gaps : union_(gaps, bands);
                 Polygons blocks = diff(original, cut);
+                // The support on each side of the opening cuts. A stretch of grid gap is given back on the piece's own side
+                // only: where a grid gap runs into an opening cut, the gap beyond the cut lies between blocks on the other
+                // side of the opening, and given back together with the crossing it would join the two sides.
+                ExPolygons sides;
+                if (has_grid && ! stretches_o.empty())
+                    sides = diff_ex(original, bands);
                 for (int round = 0; round < 3; ++ round) {
                     Polygons given_back;
                     // Shrunk by a hair, so that pieces touching along a line count as separate pieces.
                     for (const ExPolygon &piece : offset_ex(blocks, - hair)) {
                         if (piece.area() >= min_area)
                             continue;
-                        const Polygons within     = expand(to_polygons(piece), reach + hair);
-                        ExPolygons     candidates = intersection_ex(stretches_x, within);
-                        append(candidates, intersection_ex(stretches_y, within));
+                        const Polygons piece_polygons = to_polygons(piece);
+                        const Polygons within         = expand(piece_polygons, reach + hair);
+                        ExPolygons     candidates;
+                        if (sides.empty()) {
+                            candidates = intersection_ex(stretches_x, within);
+                            append(candidates, intersection_ex(stretches_y, within));
+                        } else {
+                            Polygons own;
+                            for (const ExPolygon &side : sides) {
+                                Polygons side_polygons = to_polygons(side);
+                                if (! intersection(side_polygons, piece_polygons).empty())
+                                    polygons_append(own, std::move(side_polygons));
+                            }
+                            const Polygons within_own = intersection(within, own);
+                            candidates = intersection_ex(stretches_x, within_own);
+                            append(candidates, intersection_ex(stretches_y, within_own));
+                        }
+                        // Only an opening cut beside the piece: given back, support inside the part and support outside it
+                        // are one piece again. The piece keeps the cut and gets it back on the tie layers only; a piece
+                        // too small to be a column at all gets it back on every layer.
+                        bool opening_stretch = false;
+                        if (candidates.empty() && ! stretches_o.empty() && (tie_layer || piece.area() < tiny_area)) {
+                            candidates      = intersection_ex(stretches_o, within);
+                            opening_stretch = true;
+                        }
                         const ExPolygon *best      = nullptr;
                         double           best_area = 0.;
                         for (const ExPolygon &candidate : candidates)
@@ -914,14 +1057,21 @@ static void cut_support_base_into_blocks(
                                 best_area = area;
                                 best      = &candidate;
                             }
-                        if (best != nullptr)
-                            polygons_append(given_back, expand(to_polygons(*best), overlap));
+                        if (best != nullptr) {
+                            Polygons grown = expand(to_polygons(*best), overlap);
+                            // A stretch of grid gap grows into the two blocks beside it, not into an opening cut it ends at.
+                            if (! opening_stretch && ! sides.empty())
+                                grown = diff(grown, bands);
+                            polygons_append(given_back, std::move(grown));
+                        }
                     }
                     if (given_back.empty())
                         break;
                     cut         = diff(cut, given_back);
                     stretches_x = diff(stretches_x, given_back);
                     stretches_y = diff(stretches_y, given_back);
+                    if (! stretches_o.empty())
+                        stretches_o = diff(stretches_o, given_back);
                     blocks      = diff(original, cut);
                 }
                 layer.polygons = std::move(blocks);
@@ -1093,9 +1243,9 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
         return;
 
     // After the raft, which is laid out from the uncut column bases.
-    if (m_support_params.base_block_size > 0. && m_support_params.base_block_gap > 0.) {
-        BOOST_LOG_TRIVIAL(info) << "Support generator - Cutting the base into blocks";
-        cut_support_base_into_blocks(m_support_params, m_slicing_params.has_raft(), m_slicing_params.raft_contact_top_z, intermediate_layers);
+    if (m_support_params.base_block_gap > 0. && (m_support_params.base_block_size > 0. || m_support_params.base_opening_width > 0.)) {
+        BOOST_LOG_TRIVIAL(info) << "Support generator - Cutting the base into blocks and across openings";
+        cut_support_base_into_blocks(object, m_support_params, m_slicing_params.has_raft(), m_slicing_params.raft_contact_top_z, intermediate_layers);
     }
 
 #ifdef SLIC3R_DEBUG
