@@ -902,7 +902,11 @@ static Polygons support_base_opening_bands(const Polygons &part, const Polygons 
 // only an opening cut beside it, it keeps the cut, or the support inside the part and the support outside it would be one
 // piece again: it gets the cut back on one layer in every 2 mm of height, a tie one layer thick that holds the thin column
 // steady while printing and snaps when the pieces are pulled apart. A piece under 4 % of that square is no column at
-// all and gets the cut back on every layer.
+// all and gets the cut back on every layer. With blocks and their minimum size on (2026-12-13, Boone's pick: merge
+// across rather than keep a column under the minimum standing alone), such a piece gets back, on every layer, a stretch
+// of opening cut that joins it to one piece across the opening: the cut beside it, less what lies within the cut's reach
+// of any third piece (the largest such stretch; the join has to print, and the two pieces are settled for the round, as
+// for grid stretches); the rest of the opening cut stays.
 static void cut_support_base_into_blocks(
     const PrintObject &object, const SupportParameters &support_params, const bool has_raft, const coordf_t raft_contact_top_z,
     SupportGeneratorLayersPtr &intermediate_layers)
@@ -981,6 +985,8 @@ static void cut_support_base_into_blocks(
 
     // With blocks: a square of the minimum block size (support_base_block_min_size % of the block size; 0 = none).
     const double min_area = size > 0. ? sqr(scale_(support_params.base_block_min_size)) : 0.15 * sqr(scale_(opening_width));
+    // With blocks and the minimum on: a small piece with only an opening cut beside it is merged across the opening.
+    const bool   merge_across = size > 0. && min_area > 0.;
     // A stretch of gap beside a piece lies within the gap width of it.
     const float  reach    = float(gap_scaled) + float(scale_(0.02));
     // A stretch given back is grown by this, so no hairline of gap stays between it and the two blocks.
@@ -1014,7 +1020,7 @@ static void cut_support_base_into_blocks(
         return std::make_pair(int(std::floor((y - cell_lo[1]) / cell_pitch[1])), int(std::floor((x - cell_lo[0]) / cell_pitch[0])));
     };
     tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
-        [&object, &layers, &gaps, &between_x, &between_y, &cell_of, has_grid, opening_width, gap, min_area, tiny_area, tie_spacing, reach, overlap, hair,
+        [&object, &layers, &gaps, &between_x, &between_y, &cell_of, has_grid, merge_across, opening_width, gap, min_area, tiny_area, tie_spacing, reach, overlap, hair,
          probe, probe_depth, join_length, half_width, touch_length, length_tolerance, max_rounds](const tbb::blocked_range<size_t> &range) {
             for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
                 SupportGeneratorLayer &layer    = *layers[idx];
@@ -1167,8 +1173,87 @@ static void cut_support_base_into_blocks(
                         // back, support inside the part and support outside it are one piece again. The piece keeps the cut
                         // and gets it back on the tie layers only; a piece too small to be a column at all gets it back on
                         // every layer.
+                        // With blocks and their minimum size on, the piece is merged across the opening instead (Boone's pick,
+                        // 2026-12-13): on every layer it gets back a stretch of opening cut beside it that joins it to one
+                        // other piece, and the two pieces are settled for the round; the rest of the opening cut stays. A
+                        // stretch is the opening cut beside the piece without what lies within the reach of any third piece:
+                        // given back whole, it reached past the crossing of a grid gap to the block beside the neighbour
+                        // and came within 0.04 mm of it (Body6, blocks 6, layers 71-92). Narrowed instead to where it faces
+                        // the neighbour, it joined nothing where the opening cut runs beside a grid gap and meets the
+                        // neighbour only at its end (Body6, a 1.5 mm wide column on layer 74). The join has to print, as
+                        // for grid stretches; of the stretches that join, the largest. A piece too small to be a column at
+                        // all that has no such stretch gets the largest stretch beside it back, as without blocks.
+                        ExPolygons                       opening_joins;
+                        std::vector<std::vector<size_t>> opening_touched;
                         bool opening_stretch = false;
-                        if (best == nullptr && ! any_joining && ! stretches_o.empty() && (tie_layer || piece.area() < tiny_area)) {
+                        bool opening_join    = false;
+                        if (best == nullptr && ! any_joining && ! stretches_o.empty() && merge_across) {
+                            candidates = intersection_ex(stretches_o, within);
+                            bool waiting = false;
+                            // Length along which a stretch borders this piece, and the other pieces it borders.
+                            auto borders = [&](const Polygons &stretch, std::vector<std::pair<size_t, double>> &others) {
+                                const Polygons    probed      = expand(stretch, probe);
+                                const BoundingBox probed_bbox = get_extents(probed);
+                                others.clear();
+                                for (size_t j = 0; j < pieces.size(); ++ j)
+                                    if (j != i && probed_bbox.overlap(piece_bboxes[j]))
+                                        if (const double l = area(intersection(probed, piece_polygons[j])) / probe_depth; l > touch_length)
+                                            others.emplace_back(j, l);
+                                return area(intersection(probed, piece_own)) / probe_depth;
+                            };
+                            std::vector<std::pair<size_t, double>> others;
+                            for (const ExPolygon &candidate : candidates) {
+                                const Polygons candidate_polygons = to_polygons(candidate);
+                                if (borders(candidate_polygons, others) < join_length)
+                                    continue;
+                                const std::vector<std::pair<size_t, double>> neighbours = others;
+                                // Pieces near the stretch (its bounding box grown by the reach).
+                                BoundingBox near_bbox = get_extents(candidate_polygons);
+                                near_bbox.offset(coord_t(reach + hair));
+                                for (const auto &[j, l] : neighbours) {
+                                    if (l < join_length)
+                                        continue;
+                                    // The stretch without what lies within the reach of any other piece: it joins the piece
+                                    // to j alone and keeps the cut's width from every other piece.
+                                    Polygons others_zone;
+                                    for (size_t k = 0; k < pieces.size(); ++ k)
+                                        if (k != i && k != j && near_bbox.overlap(piece_bboxes[k]))
+                                            polygons_append(others_zone, expand(piece_polygons[k], reach + hair));
+                                    for (ExPolygon &stretch : union_ex(others_zone.empty() ? candidate_polygons : diff(candidate_polygons, others_zone))) {
+                                        const Polygons stretch_polygons = to_polygons(stretch);
+                                        if (borders(stretch_polygons, others) < join_length)
+                                            continue;
+                                        auto it = std::find_if(others.begin(), others.end(), [j = j](const auto &o) { return o.first == j; });
+                                        if (it == others.end() || it->second < join_length)
+                                            continue;
+                                        std::vector<size_t> touched;
+                                        for (const auto &o : others)
+                                            touched.emplace_back(o.first);
+                                        if (std::any_of(touched.begin(), touched.end(), [&settled](const size_t k) { return settled[k] != 0; })) {
+                                            waiting = true;
+                                            continue;
+                                        }
+                                        opening_joins.emplace_back(std::move(stretch));
+                                        opening_touched.emplace_back(std::move(touched));
+                                    }
+                                }
+                            }
+                            double best_area = 0.;
+                            for (size_t k = 0; k < opening_joins.size(); ++ k)
+                                if (const double join_area = opening_joins[k].area(); join_area > best_area) {
+                                    best_area    = join_area;
+                                    best         = &opening_joins[k];
+                                    best_touched = opening_touched[k];
+                                }
+                            opening_stretch = true;
+                            opening_join    = best != nullptr;
+                            if (best == nullptr && ! waiting && piece.area() < tiny_area)
+                                for (const ExPolygon &candidate : candidates)
+                                    if (const double candidate_area = candidate.area(); candidate_area > best_area) {
+                                        best_area = candidate_area;
+                                        best      = &candidate;
+                                    }
+                        } else if (best == nullptr && ! any_joining && ! stretches_o.empty() && (tie_layer || piece.area() < tiny_area)) {
                             double best_area = 0.;
                             candidates = intersection_ex(stretches_o, within);
                             for (const ExPolygon &candidate : candidates)
@@ -1184,7 +1269,7 @@ static void cut_support_base_into_blocks(
                             if (! opening_stretch && ! sides.empty())
                                 grown = diff(grown, bands);
                             polygons_append(given_back, std::move(grown));
-                            if (! opening_stretch) {
+                            if (! opening_stretch || opening_join) {
                                 // Joined: both pieces are settled for this round.
                                 settled[i] = 1;
                                 for (const size_t j : best_touched)
