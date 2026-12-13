@@ -18023,6 +18023,280 @@ void Plater::calib_retraction(const Calib_Params& params)
     p->background_process.fff_print()->set_calib_params(params);
 }
 
+// Patched: Calibration > Seam & retraction test. Every setting the test varies travels in the project file (per-object
+// keys + calib_object_overrides, read by GCode::calib_object_apply), so a saved plate slices the same from the CLI.
+namespace {
+indexed_triangle_set seamcal_moved(indexed_triangle_set its, double dx, double dy, double dz)
+{
+    for (Vec3f &v : its.vertices)
+        v += Vec3f(float(dx), float(dy), float(dz));
+    return its;
+}
+
+struct SeamcalTextDims
+{
+    double w = 2.0, h = 3.4, s = 0.7, gap = 0.6, depth = 0.6;
+};
+
+double seamcal_text_width(const std::string &text, const SeamcalTextDims &d)
+{
+    double w = 0.;
+    for (char c : text)
+        w += (c == '.' ? d.s : d.w) + d.gap;
+    return text.empty() ? 0. : w - d.gap;
+}
+
+// Raised seven-segment text on a face that looks toward -Y at y = y_face, read upright from the front: 0-9, '-', '.'.
+void seamcal_add_text(indexed_triangle_set &its, const std::string &text, double x0, double z0, double y_face,
+                      const SeamcalTextDims &d)
+{
+    static const unsigned char seg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+    // Boxes reach 0.2 mm into the face so they fuse with it (slicing unions overlapping volumes of one object).
+    auto add = [&](double x, double z, double bw, double bh) {
+        its_merge(its, seamcal_moved(its_make_cube(bw, d.depth + 0.2, bh), x, y_face - d.depth, z));
+    };
+    const double w = d.w, h = d.h, s = d.s;
+    double       x = x0;
+    for (char ch : text) {
+        if (ch >= '0' && ch <= '9') {
+            const unsigned char m = seg[ch - '0'];
+            if (m & 0x01) add(x, z0 + h - s, w, s);             // a
+            if (m & 0x02) add(x + w - s, z0 + h / 2, s, h / 2); // b
+            if (m & 0x04) add(x + w - s, z0, s, h / 2);         // c
+            if (m & 0x08) add(x, z0, w, s);                     // d
+            if (m & 0x10) add(x, z0, s, h / 2);                 // e
+            if (m & 0x20) add(x, z0 + h / 2, s, h / 2);         // f
+            if (m & 0x40) add(x, z0 + (h - s) / 2, w, s);       // g
+        } else if (ch == '-')
+            add(x, z0 + (h - s) / 2, w, s);
+        else if (ch == '.')
+            add(x, z0, s, s);
+        x += (ch == '.' ? s : w) + d.gap;
+    }
+}
+
+std::string seamcal_shown(std::string v)
+{
+    if (!v.empty() && v.back() == '%')
+        v.pop_back();
+    return v;
+}
+
+// Upright slab, front face at y = y_face (slab behind it, `thick` deep), x from x0, `width` wide: each band's value at
+// that band's height and a raised tick at every band boundary. clip_top: the top tick ends at the top boundary instead
+// of reaching 0.2 mm above it.
+void seamcal_add_scale(indexed_triangle_set &its, const std::vector<std::string> &values, double base, double band,
+                       double x0, double width, double y_face, const SeamcalTextDims &d, bool clip_top = false)
+{
+    for (size_t i = 0; i < values.size(); ++i) {
+        const std::string t = seamcal_shown(values[i]);
+        seamcal_add_text(its, t, x0 + (width - seamcal_text_width(t, d)) / 2., base + i * band + (band - d.h) / 2., y_face, d);
+    }
+    for (size_t i = 0; i <= values.size(); ++i) {
+        const double z = base + i * band - (clip_top && i == values.size() ? 0.4 : 0.2);
+        its_merge(its, seamcal_moved(its_make_cube(width, d.depth + 0.2, 0.4), x0, y_face - d.depth, z));
+    }
+}
+} // namespace
+
+std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
+{
+    const int n_filaments = wxGetApp().filaments_cnt();
+    if (req.print == 4 && n_filaments < 2)
+        return _u8L("The nozzle swap print needs two filaments in the project.");
+    if (req.print < 1 || req.print > 4 || req.bands.size() < 2 || req.slot < 0 || req.slot >= n_filaments)
+        return _u8L("Invalid seam & retraction test settings.");
+
+    new_project(false, false, _L("Seam & retraction test"));
+    wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
+
+    auto &print_config   = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+    auto *printer_config = &wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    // Calibration-only edits to the edited process preset (never saved by this test).
+    print_config.set_key_value("raft_layers", new ConfigOptionInt(0));
+    print_config.set_key_value("enable_support", new ConfigOptionBool(false));
+    print_config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
+    wxGetApp().get_tab(Preset::TYPE_PRINT)->update_dirty();
+    wxGetApp().get_tab(Preset::TYPE_PRINT)->reload_config();
+
+    // Each filament on its usual nozzle: slot 1 left (extruder 1), slot 2 right (extruder 2), alternating after that.
+    const size_t n_extruders = printer_config->option<ConfigOptionFloats>("nozzle_diameter")->values.size();
+    if (PartPlate *plate = get_partplate_list().get_plate(0); plate != nullptr && n_extruders > 1) {
+        std::vector<int> maps(static_cast<size_t>(n_filaments));
+        for (size_t i = 0; i < maps.size(); ++i)
+            maps[i] = int(i % n_extruders) + 1;
+        plate->set_filament_map_mode(fmmManual);
+        plate->set_filament_maps(maps);
+    }
+
+    const double base = 1.0, band = 5.0;
+    auto join = [](const std::vector<std::string> &v) {
+        std::string s;
+        for (size_t i = 0; i < v.size(); ++i)
+            s += (i ? "|" : "") + v[i];
+        return s;
+    };
+    const double      height = base + band * req.bands.size();
+    const std::string bands  = join(req.bands);
+    const int         extruder = req.slot + 1;
+    const Vec3d       plate_origin = get_partplate_list().get_plate(0)->get_origin();
+
+    auto place = [this, &plate_origin](ModelObject *obj, const Vec2d &center) {
+        // add_to_plate moves an instance that is on no plate yet to the plate centre, so add it before placing.
+        const auto obj_it = std::find(model().objects.begin(), model().objects.end(), obj);
+        get_partplate_list().add_to_plate(int(std::distance(model().objects.begin(), obj_it)), 0, 0);
+        ModelInstance      *inst = obj->instances[0];
+        const BoundingBoxf3 bb   = obj->instance_bounding_box(0);
+        inst->set_offset(inst->get_offset() +
+                         Vec3d(plate_origin.x() + center.x() - bb.center().x(), plate_origin.y() + center.y() - bb.center().y(), 0.));
+        obj->invalidate_bounding_box();
+        obj->ensure_on_bed();
+    };
+    auto add = [this, &place](const std::string &name, const indexed_triangle_set &its, const Vec2d &center, int ext,
+                              int walls) {
+        ModelObject *obj = model().add_object();
+        obj->name        = name;
+        obj->add_volume(TriangleMesh(its));
+        obj->add_instance();
+        obj->config.set_key_value("extruder", new ConfigOptionInt(ext));
+        obj->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btNoBrim));
+        obj->config.set_key_value("wall_loops", new ConfigOptionInt(walls));
+        place(obj, center);
+        return obj;
+    };
+    auto test_object = [](ModelObject *obj, const std::string &spec) {
+        obj->config.set_key_value("sparse_infill_density", new ConfigOptionPercent(0));
+        obj->config.set_key_value("top_shell_layers", new ConfigOptionInt(0));
+        obj->config.set_key_value("seam_position", new ConfigOptionEnum<SeamPosition>(spRear));
+        if (!spec.empty())
+            obj->config.set_key_value("calib_object_overrides", new ConfigOptionString(spec));
+    };
+    const PaTowerLabelDims label_dims;
+    auto number_label = [&](int number, const Vec2d &center, int ext) {
+        const std::vector<std::string> lines{std::to_string(number)};
+        add("seamcal_label_" + std::to_string(number), make_pa_tower_label(lines, label_dims, pa_tower_label_size(lines, label_dims)),
+            center, ext, 2);
+    };
+    const SeamcalTextDims text;
+    auto ruler = [&](const std::vector<std::string> &values, const Vec2d &center, int ext) {
+        double tw = 0.;
+        for (const std::string &v : values)
+            tw = std::max(tw, seamcal_text_width(seamcal_shown(v), text));
+        const double width = std::ceil(tw + 3.);
+        indexed_triangle_set its = its_make_cube(width, 3., base + band * values.size());
+        seamcal_add_scale(its, values, base, band, 0., width, 0., text);
+        add("seamcal_ruler", its, center, ext, 2);
+    };
+
+    if (req.print == 1 || req.print == 2) {
+        if (req.print == 2 && req.speeds.size() != 3)
+            return _u8L("Invalid seam & retraction test settings.");
+        // Tower: base plate 72 x 12 x 1.0 mm, three posts D10 mm 30 mm apart, hollow, 2 walls, outer wall first.
+        indexed_triangle_set tower = its_make_cube(72., 12., base);
+        for (double x : {6., 36., 66.})
+            its_merge(tower, seamcal_moved(its_make_cylinder(5., height, 2. * PI / 128.), x, 6., 0.));
+        static const char *lift_name[3] = {"normal", "slope", "spiral"};
+        static const char *lift_type[3] = {"Normal Lift", "Slope Lift", "Spiral Lift"};
+        for (int t = 0; t < 6; ++t) {
+            const double y = 60. + 18. * t;
+            std::string  name, spec;
+            if (req.print == 1) {
+                name = "seamcal1_" + std::to_string(t + 1) + "_" + lift_name[t / 2] + "_wipe" + std::to_string(t % 2);
+                spec = "retraction_length=" + bands + ";z_hop_types=" + lift_type[t / 2] + ";wipe=" + std::to_string(t % 2);
+            } else {
+                name = "seamcal2_" + std::to_string(t + 1) + "_der" + req.speeds[t / 2] + "_wbel" + std::to_string(t % 2);
+                spec = "retract_restart_extra=" + bands + ";deretraction_speed=" + req.speeds[t / 2];
+            }
+            ModelObject *obj = add(name, tower, {128., y}, extruder, 2);
+            test_object(obj, spec);
+            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
+            if (req.print == 2)
+                obj->config.set_key_value("wipe_before_external_loop", new ConfigOptionBool(t % 2 == 1));
+            const Vec2d lsize = pa_tower_label_size({std::to_string(t + 1)}, label_dims);
+            number_label(t + 1, {128. - 36. - 2. - lsize.x() / 2., y}, extruder);
+        }
+        ruler(req.bands, {190., 56.5}, extruder);
+        if (req.print == 1) {
+            // Comb: nine posts D6 x 11 mm in a row on a base, gaps 1..30 mm from the peg end, never retracting inside.
+            static const double gaps[8] = {1, 2, 3, 5, 8, 12, 20, 30};
+            double x = 3.;
+            indexed_triangle_set comb;
+            std::vector<double> xs{x};
+            for (double g : gaps)
+                xs.push_back(x += 6. + g);
+            const double length = xs.back() + 3.;
+            // Base as tall as the tower number labels (1.6 mm): the posts start where the layer tour no longer
+            // includes the labels, so the comb is entered at an end post (lower, it was entered at the middle post).
+            comb = its_make_cube(length, 8., 1.6);
+            for (double px : xs)
+                its_merge(comb, seamcal_moved(its_make_cylinder(3., 11., 2. * PI / 96.), px, 4., 0.));
+            its_merge(comb, seamcal_moved(its_make_cube(4., 8., 5.), -4., 0., 0.)); // peg at the 1 mm end
+            ModelObject *obj = add("seamcal_comb", comb, {128., 215.}, extruder, 2);
+            test_object(obj, "retraction_minimum_travel=45");
+            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
+        }
+    } else if (req.print == 3) {
+        // Six cylinders D20 mm, 3 walls, hollow, no base; the spec carries only the seam gap bands.
+        const auto scarf_preset = print_config.option<ConfigOptionEnum<SeamScarfType>>("seam_slope_type");
+        const SeamScarfType scarf = scarf_preset && scarf_preset->value != SeamScarfType::None ? scarf_preset->value : SeamScarfType::All;
+        static const char *what[6] = {"scarf0_inward0", "scarf0_inward1", "scarf1_inward0", "scarf1_inward1", "order_inner_outer",
+                                      "order_outer_inner"};
+        const indexed_triangle_set cyl = its_make_cylinder(10., height, 2. * PI / 128.);
+        for (int t = 0; t < 6; ++t) {
+            const Vec2d  c(98. + 30. * (t % 3), 100. + 40. * (t / 3));
+            ModelObject *obj = add("seamcal3_" + std::to_string(t + 1) + "_" + what[t], cyl, c, extruder, 3);
+            test_object(obj, "seam_gap=" + bands);
+            if (t < 4) {
+                obj->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(t >= 2 ? scarf : SeamScarfType::None));
+                obj->config.set_key_value("wipe_on_loops", new ConfigOptionBool(t % 2 == 1));
+            } else
+                obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(t == 4 ? WallSequence::InnerOuter :
+                                                                                                         WallSequence::OuterInner));
+            number_label(t + 1, {c.x(), c.y() - 16.}, extruder);
+        }
+        ruler(req.bands, {195., 80.}, extruder);
+    } else {
+        if (req.bands2.size() != req.bands.size() || req.toolchange.size() != 2)
+            return _u8L("Invalid seam & retraction test settings.");
+        // Two cylinders D16 mm, 2 walls, outer wall first, 30 mm apart: filament 1 left, filament 2 right. Each
+        // carries its band values on a fin at its front (same object: a separate scale object would print first after
+        // a swap or last before one and take the restart or the swap-out values). The fin ends at the cylinder's top and
+        // has a solid core on every layer (modifier: 100 % infill over the fin), so every layer ends in the fin and
+        // every layer without a swap starts the seam after the same travel from the fin, in every band; a walls-only
+        // fin ended a layer in the fin only where the digits left gap infill.
+        for (int i = 0; i < 2; ++i) {
+            const std::vector<std::string> &vals = i == 0 ? req.bands : req.bands2;
+            double tw = 0.;
+            for (const std::string &v : vals)
+                tw = std::max(tw, seamcal_text_width(v, text));
+            const double width = std::ceil(tw + 3.);
+            const double h     = base + band * vals.size();
+            indexed_triangle_set its = its_make_cylinder(8., h, 2. * PI / 128.);
+            its_merge(its, seamcal_moved(its_make_cube(width, 4., h), -width / 2., -11., 0.));
+            seamcal_add_scale(its, vals, base, band, -width / 2., width, -11., text, true);
+            ModelObject *obj = add("seamcal4_" + std::to_string(i + 1) + "_slot" + std::to_string(i + 1), its,
+                                   {113. + 30. * i, 128. - 1.5}, i + 1, 2);
+            // Core: from the fin's front (digits included) back to the cylinder's front, the fin's full width and height.
+            ModelVolume *core = obj->add_volume(TriangleMesh(seamcal_moved(its_make_cube(width + 2., 4., h), -width / 2. - 1., -12., 0.)),
+                                                ModelVolumeType::PARAMETER_MODIFIER);
+            core->name = "fin core";
+            core->config.set_key_value("sparse_infill_density", new ConfigOptionPercent(100));
+            test_object(obj, "filament=" + std::to_string(i + 1) + ";retract_restart_extra_toolchange=" + join(vals) +
+                                 ";retract_length_toolchange=" + req.toolchange[size_t(i)]);
+            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
+        }
+    }
+
+    std::vector<size_t> obj_idxs;
+    for (size_t idx = 0; idx < model().objects.size(); ++idx) {
+        sidebar().obj_list()->add_object_to_list(idx);
+        obj_idxs.emplace_back(idx);
+    }
+    changed_objects(obj_idxs);
+    wxGetApp().plater()->canvas3D()->update_instance_printable_state_for_objects(obj_idxs);
+    return {};
+}
+
 void Plater::calib_VFA(const Calib_Params& params)
 {
     const auto calib_vfa_name = _L("VFA test");

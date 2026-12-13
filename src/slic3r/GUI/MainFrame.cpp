@@ -3709,6 +3709,11 @@ void MainFrame::init_menubar_as_editor()
         [this](wxCommandEvent&) { run_calibration(CalibKind::Retraction); }, "", nullptr,
         [this]() {return m_plater->is_view3D_shown();; }, this);
 
+    // Patched: Seam & retraction test
+    append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, _L("Seam && retraction test"), _L("Seam & retraction test"),
+        [this](wxCommandEvent&) { run_calibration(CalibKind::SeamRetraction); }, "", nullptr,
+        [this]() {return m_plater->is_view3D_shown();; }, this);
+
     // Cornering
     append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, _L("Cornering"), _L("Cornering calibration"),
         [this](wxCommandEvent&) { run_calibration(CalibKind::Cornering); }, "", nullptr,
@@ -3813,6 +3818,11 @@ void MainFrame::init_menubar_as_editor()
     // Retraction
     append_menu_item(calib_menu, wxID_ANY, _L("Retraction"), _L("Retraction"),
         [this](wxCommandEvent&) { run_calibration(CalibKind::Retraction); }, "", nullptr,
+        [this]() {return m_plater->is_view3D_shown();; }, this);
+
+    // Patched: Seam & retraction test
+    append_menu_item(calib_menu, wxID_ANY, _L("Seam && retraction test"), _L("Seam & retraction test"),
+        [this](wxCommandEvent&) { run_calibration(CalibKind::SeamRetraction); }, "", nullptr,
         [this]() {return m_plater->is_view3D_shown();; }, this);
 
     // Cornering
@@ -4738,6 +4748,12 @@ void MainFrame::run_calibration(CalibKind calib_kind)
         if (!m_retraction_calib_dlg)
             m_retraction_calib_dlg = new Retraction_Test_Dlg((wxWindow*) this, wxID_ANY, m_plater);
         m_retraction_calib_dlg->ShowModal();
+        break;
+    }
+    case CalibKind::SeamRetraction: {
+        // Patched: a new dialog each time, so its defaults come from the presets as they are now.
+        SeamRetraction_Test_Dlg dlg((wxWindow*) this, wxID_ANY, m_plater);
+        dlg.ShowModal();
         break;
     }
     case CalibKind::Cornering: {

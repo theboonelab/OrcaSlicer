@@ -6587,6 +6587,16 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    // Patched: per-object spec of the "Seam & retraction test" calibration plates (GCode::calib_object_apply).
+    // Grammar: entry (';' entry)*, entry = key '=' value ('|' value)*; reserved keys base, band (mm), filament
+    // (1-based). Hidden: on no settings page; set by the calibration dialog or by hand in the project file.
+    def = this->add("calib_object_overrides", coString);
+    def->label = "Calibration overrides";
+    def->tooltip = "Seam & retraction test: settings this object prints with, constant or stepped up its height "
+                   "in bands. Set by Calibration > Seam & retraction test.";
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionString(""));
+
     def = this->add("seam_position", coEnum);
     def->label = L("Seam position");
     def->category = L("Quality");

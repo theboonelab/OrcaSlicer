@@ -1317,6 +1317,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                raft_contact_elefant_foot_compensation))
     ((ConfigOptionFloat,               raft_layer_height))
     ((ConfigOptionEnum<SeamPosition>,  seam_position))
+    // Patched: seam & retraction calibration spec per object (hidden; read by GCode::calib_object_apply).
+    ((ConfigOptionString,              calib_object_overrides))
     ((ConfigOptionBool,                staggered_inner_seams))
     ((ConfigOptionFloat,               slice_closing_radius))
     ((ConfigOptionEnum<SlicingMode>,   slicing_mode))

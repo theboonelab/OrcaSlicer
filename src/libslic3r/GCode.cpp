@@ -3662,6 +3662,8 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     this->apply_print_config(print.config());
     m_config.apply(print.default_object_config());
     m_config.apply(print.default_region_config());
+    // Patched: seam & retraction calibration objects (throws on a bad spec).
+    this->calib_objects_init(print);
 
     //m_volumetric_speed = DoExport::autospeed_volumetric_limit(print);
     print.throw_if_canceled();
@@ -7888,7 +7890,10 @@ LayerResult GCode::process_layer(
                     continue;
                 const Layer *obj_layer = layers[layer_id].object_layer;
                 std::vector<ObjectByExtruder::Island> &islands = object_by_extruder.islands;
-                const bool islands_chainable = obj_layer != nullptr && islands.size() == obj_layer->lslices.size() + 1;
+                // Patched: a seam & retraction calibration object is one stop of the tour (its islands in a row, chained
+                // from where the nozzle arrives), so every island's travels stay inside the object's own settings.
+                const bool islands_chainable = obj_layer != nullptr && islands.size() == obj_layer->lslices.size() + 1 &&
+                    !(m_calib_objects_active && m_calib_specs.count(print_object) > 0);
                 for (size_t instance_id = 0; instance_id < print_object->instances().size(); ++instance_id) {
                     const size_t instance_idx = instances.size();
                     instances.emplace_back(object_by_extruder, layer_id, *print_object, instance_id,
@@ -8203,6 +8208,8 @@ LayerResult GCode::process_layer(
                              " id:" + std::to_string(instance_to_print.print_object.get_id()) + " copy " +
                              std::to_string(inst.id) + "\n";
                 }
+                // Patched: seam & retraction calibration values for this instance (no-op without any spec).
+                gcode += this->calib_object_apply(instance_to_print.print_object, m_layer, extruder_id);
                 // exclude objects
                 if (m_enable_exclude_object) {
                     if (is_BBL_Printer()) {
@@ -8439,6 +8446,8 @@ LayerResult GCode::process_layer(
                              " id:" + std::to_string(instance_to_print.print_object.get_id()) + " copy " +
                              std::to_string(inst.id) + "\n";
                 }
+                // Patched: seam & retraction calibration values for this instance (no-op without any spec).
+                gcode += this->calib_object_apply(instance_to_print.print_object, m_layer, extruder_id);
                 if (m_enable_exclude_object) {
                     if (is_BBL_Printer()) {
                         m_writer.set_object_start_str(
@@ -8803,6 +8812,202 @@ LayerResult GCode::process_layer(
     return result;
 }
 
+// Patched: seam & retraction calibration (calib_object_overrides).
+// Per-filament keys are vectors indexed by the filament's config column, read from m_config (FILAMENT_CONFIG) or from
+// the writer's config (Extruder); both use get_filament_config_index(). seam_gap is a region scalar re-applied per region.
+static const std::vector<std::string> s_calib_filament_keys = {
+    "retraction_length", "retract_restart_extra", "retraction_speed", "deretraction_speed", "z_hop", "z_hop_types",
+    "wipe", "wipe_distance", "retract_before_wipe", "retraction_minimum_travel", "retract_length_toolchange",
+    "retract_restart_extra_toolchange"};
+
+static std::string calib_trim(const std::string &s)
+{
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos)
+        return {};
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+static std::vector<std::string> calib_split(const std::string &s, char sep)
+{
+    std::vector<std::string> out;
+    size_t start = 0;
+    for (;;) {
+        size_t p = s.find(sep, start);
+        out.emplace_back(calib_trim(s.substr(start, p == std::string::npos ? std::string::npos : p - start)));
+        if (p == std::string::npos)
+            break;
+        start = p + 1;
+    }
+    return out;
+}
+
+static bool calib_number(const std::string &s, double &out)
+{
+    try {
+        size_t used = 0;
+        out = std::stod(s, &used);
+        return used == s.size() && std::isfinite(out);
+    } catch (...) {
+        return false;
+    }
+}
+
+int GCode::CalibObjectSpec::value_index(const Entry &entry, double z) const
+{
+    const int n = int(entry.values.size());
+    if (n == 1)
+        return 0; // constant: every height, the base included
+    if (z <= base + EPSILON)
+        return -1;
+    const int i = int(std::ceil((z - base) / band - 1e-6)) - 1;
+    return std::clamp(i, 0, n - 1);
+}
+
+std::string GCode::calib_object_parse(const std::string &spec, const PrintConfig &config, CalibObjectSpec &out)
+{
+    out = CalibObjectSpec();
+    std::set<std::string> seen;
+    for (const std::string &entry_text : calib_split(spec, ';')) {
+        if (entry_text.empty())
+            continue;
+        auto fail = [&entry_text](const std::string &why) { return "entry '" + entry_text + "': " + why; };
+        const size_t eq = entry_text.find('=');
+        if (eq == std::string::npos)
+            return fail("no '='");
+        const std::string key = calib_trim(entry_text.substr(0, eq));
+        const std::vector<std::string> texts = calib_split(entry_text.substr(eq + 1), '|');
+        if (key.empty())
+            return fail("no key");
+        if (!seen.insert(key).second)
+            return fail("key given twice");
+        for (const std::string &t : texts)
+            if (t.empty())
+                return fail("empty value");
+        if (key == "base" || key == "band" || key == "filament") {
+            double v = 0.;
+            if (texts.size() != 1 || !calib_number(texts.front(), v))
+                return fail("not one number");
+            if (key == "base") {
+                if (v < 0.)
+                    return fail("below 0");
+                out.base = v;
+            } else if (key == "band") {
+                if (v <= 0.)
+                    return fail("not above 0");
+                out.band = v;
+            } else {
+                const int slots = int(config.filament_diameter.values.size());
+                if (v != std::floor(v) || v < 1. || v > slots)
+                    return fail("no filament slot " + texts.front() + " (project has " + std::to_string(slots) + ")");
+                out.filament = int(v) - 1;
+            }
+            continue;
+        }
+        const bool per_filament = std::find(s_calib_filament_keys.begin(), s_calib_filament_keys.end(), key) !=
+                                  s_calib_filament_keys.end();
+        if (!per_filament && key != "seam_gap")
+            return fail("'" + key + "' is not a setting this test can change");
+        const ConfigOptionDef *def = print_config_def.get(key);
+        if (def == nullptr)
+            return fail("unknown setting");
+        CalibObjectSpec::Entry entry;
+        entry.key          = key;
+        entry.per_filament = per_filament;
+        entry.text         = texts;
+        for (const std::string &t : texts) {
+            std::shared_ptr<ConfigOption> opt(def->create_default_option());
+            bool ok = false;
+            try {
+                ok = opt->deserialize(t);
+            } catch (...) {
+                ok = false;
+            }
+            if (ok && per_filament) {
+                auto *vec = dynamic_cast<ConfigOptionVectorBase*>(opt.get());
+                ok        = vec != nullptr && vec->size() == 1 && !vec->is_nil(0);
+            }
+            if (!ok)
+                return fail("can't read '" + t + "' as " + key);
+            entry.values.emplace_back(std::move(opt));
+        }
+        out.entries.emplace_back(std::move(entry));
+    }
+    return {};
+}
+
+void GCode::calib_objects_init(const Print &print)
+{
+    m_calib_objects_active = false;
+    m_calib_specs.clear();
+    m_calib_baseline.clear();
+    m_calib_baseline_writer.clear();
+    m_calib_seam_gap.reset();
+    for (const PrintObject *object : print.objects()) {
+        const std::string &text = object->config().calib_object_overrides.value;
+        if (calib_trim(text).empty())
+            continue;
+        auto spec = std::make_shared<CalibObjectSpec>();
+        const std::string error = calib_object_parse(text, print.config(), *spec);
+        if (!error.empty())
+            throw Slic3r::SlicingError("Object \"" + object->model_object()->name + "\": calib_object_overrides " + error);
+        m_calib_specs[object] = spec;
+    }
+    if (m_calib_specs.empty())
+        return;
+    m_calib_objects_active = true;
+    for (const std::string &key : s_calib_filament_keys) {
+        if (const ConfigOption *opt = m_config.option(key))
+            m_calib_baseline.emplace_back(key, std::shared_ptr<ConfigOption>(opt->clone()));
+        if (const ConfigOption *opt = m_writer.config.option(key))
+            m_calib_baseline_writer.emplace_back(key, std::shared_ptr<ConfigOption>(opt->clone()));
+    }
+}
+
+std::string GCode::calib_object_apply(const PrintObject &object, const Layer *layer, unsigned int filament_id)
+{
+    if (!m_calib_objects_active)
+        return {};
+    // Every instance starts from the print's own values. Not at instance end: a swap-out retract reads the values of
+    // the last instance its filament printed.
+    for (const auto &[key, value] : m_calib_baseline)
+        m_config.option(key)->set(value.get());
+    for (const auto &[key, value] : m_calib_baseline_writer)
+        m_writer.config.option(key)->set(value.get());
+    m_calib_seam_gap.reset();
+
+    auto it = m_calib_specs.find(&object);
+    if (it == m_calib_specs.end() || layer == nullptr)
+        return {};
+    const CalibObjectSpec &spec = *it->second;
+    if (spec.filament >= 0 && spec.filament != int(filament_id))
+        return {};
+    const double z      = layer->print_z - object.slicing_parameters().object_print_z_min;
+    const size_t column = get_filament_config_index(int(filament_id));
+    std::string  applied;
+    for (const CalibObjectSpec::Entry &entry : spec.entries) {
+        const int idx = spec.value_index(entry, z);
+        if (idx < 0)
+            continue;
+        const ConfigOption *value = entry.values[size_t(idx)].get();
+        if (entry.per_filament) {
+            for (ConfigBase *cfg : {static_cast<ConfigBase*>(&m_config), static_cast<ConfigBase*>(&m_writer.config)})
+                if (auto *vec = dynamic_cast<ConfigOptionVectorBase*>(cfg->option(entry.key)); vec && column < vec->size())
+                    vec->set_at(value, column, 0);
+        } else {
+            m_calib_seam_gap = entry.values[size_t(idx)];
+            m_config.seam_gap.set(value);
+        }
+        applied += " " + entry.key + "=" + entry.text[size_t(idx)];
+    }
+    if (applied.empty())
+        return {};
+    char zbuf[32];
+    snprintf(zbuf, sizeof(zbuf), "%.3f", z);
+    return "; calib_object_overrides: " + object.model_object()->name + " z=" + zbuf + applied + "\n";
+}
+
 void GCode::apply_print_config(const PrintConfig &print_config)
 {
     m_writer.apply_print_config(print_config);
@@ -8963,6 +9168,13 @@ void GCode::set_extruders(const std::vector<unsigned int> &extruder_ids)
             m_wipe.enable = true;
             break;
         }
+    // Patched: a seam & retraction calibration object may turn wipe on for its filament.
+    for (const auto &[object, spec] : m_calib_specs)
+        for (const CalibObjectSpec::Entry &entry : spec->entries)
+            if (entry.key == "wipe")
+                for (const auto &value : entry.values)
+                    if (static_cast<const ConfigOptionBools*>(value.get())->get_at(0))
+                        m_wipe.enable = true;
 }
 
 std::optional<GCode::ToolchangePositionState> GCode::capture_toolchange_position()
@@ -9489,6 +9701,9 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
     for (const ObjectByExtruder::Island::Region &region : by_region)
         if (! region.perimeters.empty()) {
             m_config.apply(print.get_print_region(&region - &by_region.front()).config());
+            // Patched: seam & retraction calibration, seam gap band of the current instance.
+            if (m_calib_seam_gap)
+                m_config.seam_gap.set(m_calib_seam_gap.get());
             // BBS: for first layer, we always print wall firstly to get better bed adhesive force
             // This behaviour is same with cura
             // Patched (raft_contact_infill_first): an object's first layer on a raft prints its walls after the fill.

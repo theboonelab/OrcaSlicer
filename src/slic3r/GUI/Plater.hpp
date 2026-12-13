@@ -412,6 +412,18 @@ public:
     void calib_temp(const Calib_Params& params);
     void calib_max_vol_speed(const Calib_Params& params);
     void calib_retraction(const Calib_Params& params);
+    // Patched: Calibration > Seam & retraction test. Values as typed in the dialog (numbers, checked there).
+    struct SeamCalibRequest
+    {
+        int                      print = 1;  // 1 stringing, 2 restart, 3 seam closure, 4 nozzle swap
+        int                      slot  = 0;  // 0-based filament slot (prints 1-3)
+        std::vector<std::string> bands;      // band values up the height (print 4: slot 1)
+        std::vector<std::string> bands2;     // print 4: slot 2
+        std::vector<std::string> speeds;     // print 2: low, current, high deretraction speed
+        std::vector<std::string> toolchange; // print 4: toolchange retraction length, slot 1 and slot 2
+    };
+    // Builds the plate; returns an empty string or the reason no plate was built.
+    std::string calib_seam_retraction(const SeamCalibRequest& request);
     void calib_VFA(const Calib_Params& params);
     void calib_input_shaping_freq(const Calib_Params& params);
     void calib_input_shaping_damp(const Calib_Params& params);

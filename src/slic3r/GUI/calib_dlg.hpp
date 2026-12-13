@@ -15,6 +15,7 @@
 #include "wx/hyperlink.h"
 #include <wx/anybutton.h>
 #include <wx/checklst.h>
+#include <wx/choice.h>
 #include <wx/event.h>
 #include <wx/radiobox.h>
 #include <wx/sizer.h>
@@ -129,6 +130,31 @@ protected:
     TextInput* m_tiEnd;
     TextInput* m_tiStep;
     Plater* m_plater;
+};
+
+// Patched: Calibration > Seam & retraction test (four plates; Plater::calib_seam_retraction builds them).
+class SeamRetraction_Test_Dlg : public DPIDialog
+{
+public:
+    SeamRetraction_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
+    ~SeamRetraction_Test_Dlg();
+    void on_dpi_changed(const wxRect& suggested_rect) override;
+
+protected:
+    void on_start(wxCommandEvent& event);
+    void refresh(bool fill_defaults);
+
+    Plater*       m_plater;
+    ComboBox*     m_print;
+    ComboBox*     m_slot;
+    wxStaticText* m_slot_text;
+    wxStaticText* m_bands_text;
+    TextInput*    m_tiBands;
+    wxStaticText* m_bands2_text;
+    TextInput*    m_tiBands2;
+    wxStaticText* m_extra_text;
+    TextInput*    m_tiExtra;
+    wxStaticText* m_legend;
 };
 
 class Input_Shaping_Freq_Test_Dlg : public DPIDialog

@@ -1,4 +1,5 @@
 #include "calib_dlg.hpp"
+#include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "MsgDialog.hpp"
 #include "I18N.hpp"
@@ -1156,6 +1157,326 @@ void Retraction_Test_Dlg::on_dpi_changed(const wxRect& suggested_rect) {
     this->Refresh();
     Fit();
 
+}
+
+// Patched: SeamRetraction_Test_Dlg (Calibration > Seam & retraction test)
+//
+namespace {
+// Current value of filament setting `key` (printer-side name, e.g. "retraction_length") for 0-based `slot`: the
+// project's edited filament preset at the element the slicer reads for the slot's nozzle (slot 1 left, slot 2 right,
+// as the plate maps them: extruder slot % 2); nil -> the printer's value for that nozzle.
+std::string seamcal_current(int slot, const std::string& key)
+{
+    const DynamicPrintConfig cfg  = wxGetApp().preset_bundle->full_config(false);
+    auto                     strs = [&cfg](const std::string& k) {
+        const auto* o = dynamic_cast<const ConfigOptionVectorBase*>(cfg.option(k));
+        return o ? o->vserialize() : std::vector<std::string>();
+    };
+    const std::vector<std::string> types = strs("extruder_type"), volumes = strs("nozzle_volume_type");
+    const size_t extruder = types.size() > 1 ? size_t(slot % 2) : 0;
+    const std::string variant = (extruder < types.size() ? types[extruder] : std::string()) + " " +
+                                (extruder < volumes.size() ? volumes[extruder] : std::string("Standard"));
+    const std::vector<std::string> fil = strs("filament_" + key), fev = strs("filament_extruder_variant");
+    std::vector<int> self;
+    if (auto* o = cfg.option<ConfigOptionInts>("filament_self_index"))
+        self = o->values;
+    std::string v;
+    if (fil.size() == fev.size() && self.size() == fev.size()) {
+        for (size_t i = 0; i < fev.size(); ++i)
+            if (self[i] == slot + 1 && fev[i] == variant) {
+                v = fil[i];
+                break;
+            }
+    } else if (size_t(slot) < fil.size())
+        v = fil[size_t(slot)];
+    if (!v.empty() && v != "nil")
+        return v;
+    const std::vector<std::string> mach = strs(key), pev = strs("printer_extruder_variant");
+    size_t j = extruder;
+    for (size_t i = 0; i < pev.size(); ++i)
+        if (pev[i] == variant) {
+            j = i;
+            break;
+        }
+    return mach.empty() ? std::string("0") : mach[j < mach.size() ? j : 0];
+}
+
+double seamcal_num(const std::string& s)
+{
+    try {
+        return std::stod(s);
+    } catch (...) {
+        return 0.;
+    }
+}
+
+std::string seamcal_fmt(double v)
+{
+    v = std::round(v * 1000.) / 1000.;
+    if (std::abs(v) < 5e-4)
+        v = 0.;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%g", v);
+    return buf;
+}
+
+// Six values, the current one fourth from the bottom; shifted up so the lowest is at least `lowest`.
+wxString seamcal_steps(double current, double step, double lowest = -1e9)
+{
+    double low = current - 3. * step;
+    if (low < lowest)
+        low = lowest;
+    wxString out;
+    for (int k = 0; k < 6; ++k)
+        out += (k ? ", " : "") + seamcal_fmt(low + k * step);
+    return out;
+}
+
+// Splits a typed list on commas, spaces or '|'; every value a number (print 3: '%' allowed). Empty on error.
+std::vector<std::string> seamcal_parse(const wxString& text, bool allow_percent, size_t min_n, size_t max_n)
+{
+    std::vector<std::string> out;
+    std::string              cur;
+    const std::string        s = into_u8(text) + ",";
+    for (char c : s) {
+        if (c == ',' || c == ' ' || c == '|' || c == ';' || c == '\t') {
+            if (!cur.empty()) {
+                std::string num = cur;
+                if (allow_percent && !num.empty() && num.back() == '%')
+                    num.pop_back();
+                size_t used = 0;
+                double v    = 0.;
+                try {
+                    v = std::stod(num, &used);
+                } catch (...) {
+                    return {};
+                }
+                if (used != num.size() || !std::isfinite(v))
+                    return {};
+                out.push_back(cur);
+                cur.clear();
+            }
+        } else
+            cur += c;
+    }
+    if (out.size() < min_n || out.size() > max_n)
+        return {};
+    return out;
+}
+
+const wxString seamcal_legend[4] = {
+    "Up the height: Retraction length, one band per value, lowest band at the bottom.\n"
+    "Towers, front (1) to back (6):\n"
+    "  1  Z-hop type Normal Lift, Wipe while retracting off\n"
+    "  2  Normal Lift, wipe on\n"
+    "  3  Slope Lift, wipe off\n"
+    "  4  Slope Lift, wipe on\n"
+    "  5  Spiral Lift, wipe off\n"
+    "  6  Spiral Lift, wipe on\n"
+    "Comb (back row, Travel distance threshold test): never retracts inside; gaps 1, 2, 3, 5, 8, 12, 20, 30 mm\n"
+    "from the peg end.\n"
+    "Read the middle post of each tower.",
+    "Up the height: Extra length on restart, one band per value.\n"
+    "Towers, front (1) to back (6): Deretraction speed x Wipe before external loop\n"
+    "  1  low speed, off\n"
+    "  2  low speed, on\n"
+    "  3  current speed, off\n"
+    "  4  current speed, on\n"
+    "  5  high speed, off\n"
+    "  6  high speed, on\n"
+    "Read the seam line of the middle post of each tower.",
+    "Up the height: Seam gap, one band per value (% of the nozzle diameter, or mm).\n"
+    "Columns (front row 1-3 left to right, back row 4-6):\n"
+    "  1  Scarf joint seam none, Wipe on loops off\n"
+    "  2  scarf none, wipe on loops on\n"
+    "  3  scarf as the preset (or All), wipe on loops off\n"
+    "  4  scarf as the preset (or All), wipe on loops on\n"
+    "  5  as the preset, Walls printing order Inner/Outer\n"
+    "  6  as the preset, Walls printing order Outer/Inner\n"
+    "On the scarf cylinders (3-5) the nozzle travels about 5-6 mm to the outer wall's start. If the filament's\n"
+    "Travel distance threshold is below that, it retracts there, as in real prints, and those seams include the\n"
+    "restart. Raising the threshold above it (if print 1's comb allows) removes that: make this print again after.",
+    "Up the height: Extra length on restart (Toolchange), one band per value; left cylinder = filament 1,\n"
+    "right cylinder = filament 2, each with its values on its own front fin.\n"
+    "Toolchange retraction length stays the same for the whole print (one value per filament).\n"
+    "Each cylinder's seam line alternates layer by layer: a restart after a nozzle swap, then a normal restart\n"
+    "(after a retraction and the travel from the fin, the same in every band). Compare band with band, never single\n"
+    "layers: the band whose seam line looks most even from layer to layer is where the swap restart matches the\n"
+    "normal one. Make this print after print 2's pick is in the preset. Needs two filaments in the project."};
+} // namespace
+
+SeamRetraction_Test_Dlg::SeamRetraction_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
+    : DPIDialog(parent, id, _L("Seam & retraction test"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    , m_plater(plater)
+{
+    SetBackgroundColour(*wxWHITE);
+    SetForegroundColour(wxColour("#363636"));
+    SetFont(Label::Body_14);
+
+    wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
+    SetSizer(v_sizer);
+
+    LabeledStaticBox* stb            = new LabeledStaticBox(this, _L("Settings"));
+    wxStaticBoxSizer* settings_sizer = new wxStaticBoxSizer(stb, wxVERTICAL);
+    // Labels up to "Filament 1: Extra length on restart (Toolchange), bottom to top (mm)" fit on one line.
+    const wxSize      st_size        = FromDIP(wxSize(480, -1));
+    const wxSize      ti_size        = FromDIP(wxSize(300, -1));
+    auto row = [&](wxWindow* label, wxWindow* field) {
+        auto s = new wxBoxSizer(wxHORIZONTAL);
+        s->Add(label, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(2));
+        s->Add(field, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(2));
+        settings_sizer->Add(s, 0, wxLEFT, FromDIP(3));
+    };
+
+    // Orca's ComboBox, not wxChoice: a closed wxChoice shows no text in the dark theme.
+    m_print = new ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition, ti_size, 0, nullptr, wxCB_READONLY);
+    for (const char* p : {"1  Stringing", "2  Restart", "3  Seam closure", "4  Nozzle swap"})
+        m_print->Append(p);
+    m_print->SetSelection(0);
+    row(new wxStaticText(this, wxID_ANY, _L("Print"), wxDefaultPosition, st_size), m_print);
+
+    const auto& presets = wxGetApp().preset_bundle->filament_presets;
+    m_slot = new ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition, ti_size, 0, nullptr, wxCB_READONLY);
+    for (size_t i = 0; i < presets.size(); ++i)
+        m_slot->Append(wxString::Format("%d  %s", int(i + 1), from_u8(presets[i])));
+    m_slot->SetSelection(0);
+    m_slot_text = new wxStaticText(this, wxID_ANY, _L("Filament"), wxDefaultPosition, st_size);
+    row(m_slot_text, m_slot);
+
+    m_bands_text = new wxStaticText(this, wxID_ANY, "", wxDefaultPosition, st_size);
+    m_tiBands    = new TextInput(this, "", "", "", wxDefaultPosition, ti_size);
+    row(m_bands_text, m_tiBands);
+    m_bands2_text = new wxStaticText(this, wxID_ANY, "", wxDefaultPosition, st_size);
+    m_tiBands2    = new TextInput(this, "", "", "", wxDefaultPosition, ti_size);
+    row(m_bands2_text, m_tiBands2);
+    m_extra_text = new wxStaticText(this, wxID_ANY, "", wxDefaultPosition, st_size);
+    m_tiExtra    = new TextInput(this, "", "", "", wxDefaultPosition, ti_size);
+    row(m_extra_text, m_tiExtra);
+
+    m_legend = new wxStaticText(this, wxID_ANY, "");
+    settings_sizer->Add(m_legend, 0, wxALL, FromDIP(8));
+
+    v_sizer->Add(settings_sizer, 0, wxTOP | wxRIGHT | wxLEFT | wxEXPAND, FromDIP(10));
+    v_sizer->AddSpacer(FromDIP(5));
+
+    auto dlg_btns = new DialogButtons(this, {"OK"});
+    v_sizer->Add(dlg_btns, 0, wxEXPAND);
+    dlg_btns->GetOK()->Bind(wxEVT_BUTTON, &SeamRetraction_Test_Dlg::on_start, this);
+    m_print->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { refresh(true); });
+    m_slot->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { refresh(true); });
+
+    refresh(true);
+    wxGetApp().UpdateDlgDarkUI(this);
+}
+
+SeamRetraction_Test_Dlg::~SeamRetraction_Test_Dlg() {}
+
+void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
+{
+    const int print = m_print->GetSelection() + 1;
+    const int slot  = std::max(0, m_slot->GetSelection());
+    m_slot->Enable(print != 4);
+    m_slot_text->Enable(print != 4);
+    const bool two = m_slot->GetCount() >= 2;
+    switch (print) {
+    case 1:
+        m_bands_text->SetLabel(_L("Retraction length, bottom to top (mm)"));
+        break;
+    case 2:
+        m_bands_text->SetLabel(_L("Extra length on restart, bottom to top (mm)"));
+        m_extra_text->SetLabel(_L("Deretraction speed: low, current, high (mm/s)"));
+        break;
+    case 3:
+        m_bands_text->SetLabel(_L("Seam gap, bottom to top (% or mm)"));
+        break;
+    default:
+        m_bands_text->SetLabel(_L("Filament 1: Extra length on restart (Toolchange), bottom to top (mm)"));
+        m_bands2_text->SetLabel(_L("Filament 2: Extra length on restart (Toolchange), bottom to top (mm)"));
+        m_extra_text->SetLabel(_L("Toolchange retraction length: filament 1, filament 2 (mm)"));
+        break;
+    }
+    if (fill_defaults) {
+        auto cur = [](int s, const char* key) { return seamcal_num(seamcal_current(s, key)); };
+        switch (print) {
+        case 1: {
+            const double c = cur(slot, "retraction_length");
+            m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(c, c <= 1.2 + 1e-9 ? 0.2 : 0.5, 0.2));
+            break;
+        }
+        case 2: {
+            m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(cur(slot, "retract_restart_extra"), 0.04));
+            const double d = cur(slot, "deretraction_speed");
+            m_tiExtra->GetTextCtrl()->SetValue(seamcal_fmt(std::round(0.6 * d)) + ", " + seamcal_fmt(d) + ", " +
+                                               seamcal_fmt(std::round(1.6 * d)));
+            break;
+        }
+        case 3: m_tiBands->GetTextCtrl()->SetValue("0%, 5%, 10%, 15%, 20%, 30%"); break;
+        default:
+            m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(cur(0, "retract_restart_extra_toolchange"), 0.04));
+            m_tiBands2->GetTextCtrl()->SetValue(two ? seamcal_steps(cur(1, "retract_restart_extra_toolchange"), 0.04) : wxString());
+            m_tiExtra->GetTextCtrl()->SetValue(seamcal_fmt(cur(0, "retract_length_toolchange")) + ", " +
+                                               (two ? seamcal_fmt(cur(1, "retract_length_toolchange")) : std::string()));
+            break;
+        }
+    }
+    m_bands2_text->Show(print == 4);
+    m_tiBands2->Show(print == 4);
+    m_extra_text->Show(print == 2 || print == 4);
+    m_tiExtra->Show(print == 2 || print == 4);
+    m_legend->SetLabel(seamcal_legend[print - 1]);
+    Layout();
+    Fit();
+}
+
+void SeamRetraction_Test_Dlg::on_start(wxCommandEvent& event)
+{
+    Plater::SeamCalibRequest req;
+    req.print = m_print->GetSelection() + 1;
+    req.slot  = std::max(0, m_slot->GetSelection());
+    auto fail = [](const wxString& msg) {
+        MessageDialog dlg(nullptr, msg, wxEmptyString, wxICON_WARNING | wxOK);
+        dlg.ShowModal();
+    };
+    if (req.print == 4 && m_slot->GetCount() < 2) {
+        fail(_L("The nozzle swap print needs two filaments in the project."));
+        return;
+    }
+    req.bands = seamcal_parse(m_tiBands->GetTextCtrl()->GetValue(), req.print == 3, 2, 8);
+    if (req.bands.empty()) {
+        fail(_L("Enter 2 to 8 numbers for the bands, separated by commas."));
+        return;
+    }
+    if (req.print == 4) {
+        req.bands2 = seamcal_parse(m_tiBands2->GetTextCtrl()->GetValue(), false, 2, 8);
+        if (req.bands2.size() != req.bands.size()) {
+            fail(_L("Enter the same number of band values (2 to 8) for both filaments."));
+            return;
+        }
+        req.toolchange = seamcal_parse(m_tiExtra->GetTextCtrl()->GetValue(), false, 2, 2);
+        if (req.toolchange.empty()) {
+            fail(_L("Enter two toolchange retraction lengths, filament 1 and filament 2."));
+            return;
+        }
+    }
+    if (req.print == 2) {
+        req.speeds = seamcal_parse(m_tiExtra->GetTextCtrl()->GetValue(), false, 3, 3);
+        if (req.speeds.empty()) {
+            fail(_L("Enter three deretraction speeds: low, current, high."));
+            return;
+        }
+    }
+    const std::string error = m_plater->calib_seam_retraction(req);
+    if (!error.empty()) {
+        fail(from_u8(error));
+        return;
+    }
+    EndModal(wxID_OK);
+}
+
+void SeamRetraction_Test_Dlg::on_dpi_changed(const wxRect& suggested_rect)
+{
+    this->Refresh();
+    Fit();
 }
 
 // Input_Shaping_Freq_Test_Dlg

@@ -215,6 +215,9 @@ std::vector<std::string> SettingsFactory::get_options(const bool is_part)
     if (!is_part) {
         PrintObjectConfig obj_config;
         std::vector<std::string> obj_options = obj_config.keys();
+        // Patched: the Seam & retraction test's per-object spec has no settings page (no row in the object list).
+        obj_options.erase(std::remove(obj_options.begin(), obj_options.end(), std::string("calib_object_overrides")),
+                          obj_options.end());
         options.insert(options.end(), obj_options.begin(), obj_options.end());
     }
     return options;

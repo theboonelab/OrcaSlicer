@@ -150,7 +150,8 @@ enum class CalibKind : int
     Cornering, 
     InputShapingFreq, 
     InputShapingDamp,
-    VFA
+    VFA,
+    SeamRetraction // Patched: Seam & retraction test
 };
 
 class MainFrame : public DPIFrame

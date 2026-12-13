@@ -332,6 +332,26 @@ public:
     // append full config to the given string
     static void append_full_config(const Print& print, std::string& str);
 
+    // Patched: seam & retraction calibration. One object's parsed calib_object_overrides.
+    struct CalibObjectSpec
+    {
+        struct Entry
+        {
+            std::string                                key;
+            bool                                       per_filament = true;  // false: region scalar (seam_gap)
+            std::vector<std::shared_ptr<ConfigOption>> values;                // one-element vector options / scalars
+            std::vector<std::string>                   text;                  // the values as written
+        };
+        double             base     = 1.0;
+        double             band     = 5.0;
+        int                filament = -1; // 0-based; -1 = whichever filament prints the object
+        std::vector<Entry> entries;
+        // Index into Entry::values for a height above the object's bottom; -1 = keep the print's value.
+        int value_index(const Entry &entry, double z) const;
+    };
+    // Parses a spec; returns an empty string or the error ("entry '<entry>': <reason>").
+    static std::string calib_object_parse(const std::string &spec, const PrintConfig &config, CalibObjectSpec &out);
+
     // Per-filament config-slot resolvers for the current layer (m_cur_layer_idx): the filament
     // resolver keys filament-indexed arrays, the nozzle resolver keys (extruder x volume-type)
     // slot arrays. Both degenerate to filament_id / extruder index on single-volume printers.
@@ -747,6 +767,14 @@ protected:
     Vec2d                               m_origin;
     FullPrintConfig                     m_config;
     DynamicConfig                       m_calib_config;
+    // Patched: seam & retraction calibration hook state (see calib_objects_init / calib_object_apply).
+    bool                                                         m_calib_objects_active = false;
+    std::map<const PrintObject*, std::shared_ptr<CalibObjectSpec>> m_calib_specs;
+    std::vector<std::pair<std::string, std::shared_ptr<ConfigOption>>> m_calib_baseline;        // m_config
+    std::vector<std::pair<std::string, std::shared_ptr<ConfigOption>>> m_calib_baseline_writer; // m_writer.config
+    std::shared_ptr<ConfigOption>                                m_calib_seam_gap;  // seam_gap for the current instance
+    void        calib_objects_init(const Print &print);
+    std::string calib_object_apply(const PrintObject &object, const Layer *layer, unsigned int filament_id);
     // scaled G-code resolution
     double                              m_scaled_resolution;
     GCodeWriter                         m_writer;
