@@ -1274,7 +1274,10 @@ const wxString seamcal_legend[4] = {
     "  4  Slope Lift, wipe on\n"
     "  5  Spiral Lift, wipe off\n"
     "  6  Spiral Lift, wipe on\n"
-    "Each post prints its outer wall last: the nozzle stops, wipes and lifts on the outside face.\n"
+    "Each post is a triangle with one wall and a corner at the back. Seen from behind, the nozzle arrives at that\n"
+    "corner, restarts and prints the left face first (the restart shows there), ends with the right face (the stop\n"
+    "and retraction show there), then travels straight to the next post's corner. A wipe runs back over the start of\n"
+    "the left face.\n"
     "Comb (in front, Travel distance threshold test): never retracts inside; the number between two posts is\n"
     "the travel between them in mm.\n"
     "Read the middle post of each tower.",

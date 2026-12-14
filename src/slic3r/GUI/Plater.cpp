@@ -18140,6 +18140,21 @@ indexed_triangle_set seamcal_flat_text(const std::string &text, double cx, doubl
     }
     return its;
 }
+
+// Upright equilateral triangular prism (side `side`), centroid at the origin, one corner toward +Y, z 0 to h.
+indexed_triangle_set seamcal_triangle_post(double side, double h)
+{
+    const double         r = side / std::sqrt(3.);
+    indexed_triangle_set its;
+    for (int i = 0; i < 3; ++i) { // corners counter-clockwise seen from above, from the +Y corner; bottom then top
+        const double a = PI / 2. + 2. * PI * i / 3.;
+        its.vertices.emplace_back(float(r * std::cos(a)), float(r * std::sin(a)), 0.f);
+        its.vertices.emplace_back(float(r * std::cos(a)), float(r * std::sin(a)), float(h));
+    }
+    // Outward-facing: bottom, top, then the three sides.
+    its.indices = {{0, 4, 2}, {1, 3, 5}, {0, 2, 3}, {0, 3, 1}, {2, 4, 5}, {2, 5, 3}, {4, 0, 1}, {4, 1, 5}};
+    return its;
+}
 } // namespace
 
 std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
@@ -18271,10 +18286,16 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
 
     if (req.print == 1 || req.print == 2) {
         // Two rows of three towers, 50 mm clear between the rows: towers 1-3 at the back, 4-6 at the front, 1 and 4 at the
-        // +X end. Tower: base plate 72 x 12 x 1.0 mm, three posts D10 mm 30 mm apart, hollow, 2 walls, scarf off (the
-        // restart and the leaving point at the back point), visited from +X to -X on every tower (a wipe moves toward
-        // the next post on all of them). Print 1 prints the outer wall last (it leaves from the visible face), print 2
-        // first (it restarts on it).
+        // +X end. Tower: base plate 72 x 12 x 1.0 mm, three posts 30 mm apart, hollow, scarf off, visited from +X to -X
+        // on every tower.
+        // Print 1: triangular posts (side 10 mm, a corner at the back), one wall printed clockwise seen from above. The
+        // nozzle arrives at the back corner, restarts there and prints the +X face first (left seen from behind: the
+        // restart shows on it), ends with the -X face (right seen from behind: the stop and retraction show there) back
+        // at the corner, retracts there and travels straight to the next post's corner. A wipe re-traces the start of
+        // the +X face (Orca wipes a loop along its beginning). Wipe on loops and wipe before external loop off: nothing
+        // else moves the nozzle at the corner.
+        // Print 2: posts D10 mm, 2 walls, outer wall first (it restarts on the visible face), restart and leaving point
+        // at the back point.
         const double y_back = 190., y_front = 128.;
         const double x0     = (x_min + x_max - row_w) / 2.;
         static const char *lift_name[3] = {"normal", "slope", "spiral"};
@@ -18284,7 +18305,9 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
             const double tx = x0 + tower_w * (2 - t % 3);
             indexed_triangle_set tower = seamcal_moved(its_make_cube(tower_w, tower_d, base), tx, y - tower_d / 2., 0.);
             for (double px : {6., 36., 66.})
-                its_merge(tower, seamcal_moved(its_make_cylinder(5., height, 2. * PI / 128.), tx + px, y, 0.));
+                its_merge(tower, seamcal_moved(req.print == 1 ? seamcal_triangle_post(10., height) :
+                                                                its_make_cylinder(5., height, 2. * PI / 128.),
+                                               tx + px, y, 0.));
             std::string name, spec;
             if (req.print == 1) {
                 name = "seamcal1_" + std::to_string(t + 1) + "_" + lift_name[t / 2] + "_wipe" + std::to_string(t % 2);
@@ -18293,13 +18316,18 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
                 name = "seamcal2_" + std::to_string(t + 1) + "_der" + req.speeds[t / 2] + "_wbel" + std::to_string(t % 2);
                 spec = "retract_restart_extra=" + bands + ";deretraction_speed=" + req.speeds[t / 2];
             }
-            ModelObject *obj = add(name, tower, extruder, 2);
+            ModelObject *obj = add(name, tower, extruder, req.print == 1 ? 1 : 2);
             test_object(obj, spec + ";order=-x");
             scarf_off(obj);
-            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(req.print == 1 ? WallSequence::InnerOuter :
-                                                                                                          WallSequence::OuterInner));
-            if (req.print == 2)
+            if (req.print == 1) {
+                obj->config.set_key_value("wall_direction", new ConfigOptionEnum<WallDirection>(WallDirection::Clockwise));
+                obj->config.set_key_value("wipe_on_loops", new ConfigOptionBool(false));
+                obj->config.set_key_value("wipe_before_external_loop", new ConfigOptionBool(false));
+                obj->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
+            } else {
+                obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
                 obj->config.set_key_value("wipe_before_external_loop", new ConfigOptionBool(t % 2 == 1));
+            }
             // Number between the middle post and the -X post (right of the middle post seen from behind).
             cut(obj, seamcal_flat_text(std::to_string(t + 1), tx + 51., y, base + 0.4, number_dims));
         }
