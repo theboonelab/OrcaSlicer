@@ -18025,6 +18025,8 @@ void Plater::calib_retraction(const Calib_Params& params)
 
 // Patched: Calibration > Seam & retraction test. Every setting the test varies travels in the project file (per-object
 // keys + calib_object_overrides, read by GCode::calib_object_apply), so a saved plate slices the same from the CLI.
+// Layout (2026-12-14): every plate is read from behind (+Y): seams at the back, values and numbers readable from there,
+// and each plate's pieces join into one sheet through bases that touch (outlines grow 0.1 mm per side when sliced).
 namespace {
 indexed_triangle_set seamcal_moved(indexed_triangle_set its, double dx, double dy, double dz)
 {
@@ -18046,14 +18048,18 @@ double seamcal_text_width(const std::string &text, const SeamcalTextDims &d)
     return text.empty() ? 0. : w - d.gap;
 }
 
-// Raised seven-segment text on a face that looks toward -Y at y = y_face, read upright from the front: 0-9, '-', '.'.
+// Raised seven-segment text on an upright face at y = y_face, text block from x0: 0-9, '-', '.'. back = false: the face
+// looks toward -Y and the text reads upright from the front; back = true: the face looks toward +Y and the text reads
+// upright from behind (mirrored in x).
 void seamcal_add_text(indexed_triangle_set &its, const std::string &text, double x0, double z0, double y_face,
-                      const SeamcalTextDims &d)
+                      const SeamcalTextDims &d, bool back = false)
 {
     static const unsigned char seg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+    const double tw = seamcal_text_width(text, d);
     // Boxes reach 0.2 mm into the face so they fuse with it (slicing unions overlapping volumes of one object).
     auto add = [&](double x, double z, double bw, double bh) {
-        its_merge(its, seamcal_moved(its_make_cube(bw, d.depth + 0.2, bh), x, y_face - d.depth, z));
+        const double bx = back ? x0 + tw - (x - x0) - bw : x;
+        its_merge(its, seamcal_moved(its_make_cube(bw, d.depth + 0.2, bh), bx, back ? y_face - 0.2 : y_face - d.depth, z));
     };
     const double w = d.w, h = d.h, s = d.s;
     double       x = x0;
@@ -18082,20 +18088,57 @@ std::string seamcal_shown(std::string v)
     return v;
 }
 
-// Upright slab, front face at y = y_face (slab behind it, `thick` deep), x from x0, `width` wide: each band's value at
-// that band's height and a raised tick at every band boundary. clip_top: the top tick ends at the top boundary instead
-// of reaching 0.2 mm above it.
+// Upright scale on a face at y = y_face, x from x0, `width` wide: each band's value at that band's height and a raised
+// tick at every band boundary. clip_top: the top tick ends at the top boundary instead of reaching 0.2 mm above it.
+// back: the face looks toward +Y, read from behind (see seamcal_add_text).
 void seamcal_add_scale(indexed_triangle_set &its, const std::vector<std::string> &values, double base, double band,
-                       double x0, double width, double y_face, const SeamcalTextDims &d, bool clip_top = false)
+                       double x0, double width, double y_face, const SeamcalTextDims &d, bool clip_top = false,
+                       bool back = false)
 {
     for (size_t i = 0; i < values.size(); ++i) {
         const std::string t = seamcal_shown(values[i]);
-        seamcal_add_text(its, t, x0 + (width - seamcal_text_width(t, d)) / 2., base + i * band + (band - d.h) / 2., y_face, d);
+        seamcal_add_text(its, t, x0 + (width - seamcal_text_width(t, d)) / 2., base + i * band + (band - d.h) / 2., y_face, d,
+                         back);
     }
     for (size_t i = 0; i <= values.size(); ++i) {
         const double z = base + i * band - (clip_top && i == values.size() ? 0.4 : 0.2);
-        its_merge(its, seamcal_moved(its_make_cube(width, d.depth + 0.2, 0.4), x0, y_face - d.depth, z));
+        its_merge(its, seamcal_moved(its_make_cube(width, d.depth + 0.2, 0.4), x0, back ? y_face - 0.2 : y_face - d.depth, z));
     }
+}
+
+struct SeamcalFlatDims
+{
+    double w = 4.5, h = 7.5, s = 1.2, gap = 1.2, bridge = 0.8;
+};
+
+// Seven-segment digits lying flat, centred on (cx, cy), as boxes from z 0 to zh, to cut through a base (negative volume).
+// Read from behind (+Y): each glyph is turned 180 degrees about Z. Stencil: segment f stops `bridge` short of a and e
+// short of d, so no closed segment loop (0, 6, 8, 9) cuts an island out of the base.
+indexed_triangle_set seamcal_flat_text(const std::string &text, double cx, double cy, double zh, const SeamcalFlatDims &d)
+{
+    static const unsigned char seg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+    const double tw = text.size() * d.w + (text.empty() ? 0. : (text.size() - 1) * d.gap);
+    indexed_triangle_set its;
+    // (u, v): glyph coordinates from the text block's lower-left corner, u to the right, v up.
+    auto add = [&](double u, double v, double bw, double bh) {
+        its_merge(its, seamcal_moved(its_make_cube(bw, bh, zh), cx + tw / 2. - u - bw, cy + d.h / 2. - v - bh, 0.));
+    };
+    const double w = d.w, h = d.h, s = d.s, b = d.bridge;
+    double       u = 0.;
+    for (char ch : text) {
+        if (ch >= '0' && ch <= '9') {
+            const unsigned char m = seg[ch - '0'];
+            if (m & 0x01) add(u, h - s, w, s);             // a
+            if (m & 0x02) add(u + w - s, h / 2, s, h / 2); // b
+            if (m & 0x04) add(u + w - s, 0., s, h / 2);    // c
+            if (m & 0x08) add(u, 0., w, s);                // d
+            if (m & 0x10) add(u, s + b, s, h / 2 - s - b); // e, short of d
+            if (m & 0x20) add(u, h / 2, s, h / 2 - s - b); // f, short of a
+            if (m & 0x40) add(u, (h - s) / 2, w, s);       // g
+        }
+        u += w + d.gap;
+    }
+    return its;
 }
 } // namespace
 
@@ -18106,16 +18149,45 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         return _u8L("The nozzle swap print needs two filaments in the project.");
     if (req.print < 1 || req.print > 4 || req.bands.size() < 2 || req.slot < 0 || req.slot >= n_filaments)
         return _u8L("Invalid seam & retraction test settings.");
+    if (req.print == 2 && req.speeds.size() != 3)
+        return _u8L("Invalid seam & retraction test settings.");
+    if (req.print == 4 && (req.bands2.size() != req.bands.size() || req.toolchange.size() != 2))
+        return _u8L("Invalid seam & retraction test settings.");
+
+    const double          base = 1.0, band = 5.0;
+    const double          x_min = 21.0, x_max = 255.5; // every nozzle reaches x 20.5-256; outlines grow 0.1 mm per side
+    const SeamcalTextDims text;
+    auto ruler_width = [&text](const std::vector<std::string> &values) {
+        double tw = 0.;
+        for (const std::string &v : values)
+            tw = std::max(tw, seamcal_text_width(seamcal_shown(v), text));
+        return std::ceil(tw + 3.);
+    };
+    // Prints 1-2: two rows of three towers 72 mm long, butted, and a ruler (row end + 2 mm gap + slab + 1 mm) beside them.
+    const double tower_w = 72., tower_d = 12.;
+    const double row_w   = (req.print == 3 ? 6. * 30. : 3. * tower_w) + 2. + ruler_width(req.bands) + 1.;
+    // Print 4: each fin stands on the outer side of its cylinder (x 113 and 143), as wide as its values (below).
+    auto fin_width = [&text](const std::vector<std::string> &values) {
+        double tw = 0.;
+        for (const std::string &v : values)
+            tw = std::max(tw, seamcal_text_width(v, text));
+        return std::ceil(tw + 3.);
+    };
+    if (req.print != 4 ? x_min + row_w > x_max :
+                         113. - 8. - fin_width(req.bands) < x_min || 143. + 8. + fin_width(req.bands2) > x_max)
+        return _u8L("The band values are too long for the ruler beside the test objects: use shorter values.");
 
     new_project(false, false, _L("Seam & retraction test"));
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
 
     auto &print_config   = wxGetApp().preset_bundle->prints.get_edited_preset().config;
     auto *printer_config = &wxGetApp().preset_bundle->printers.get_edited_preset().config;
-    // Calibration-only edits to the edited process preset (never saved by this test).
+    // Calibration-only edits to the edited process preset (never saved by this test). Avoid crossing walls off: every
+    // travel is one straight line from the last point printed to the next.
     print_config.set_key_value("raft_layers", new ConfigOptionInt(0));
     print_config.set_key_value("enable_support", new ConfigOptionBool(false));
     print_config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
+    print_config.set_key_value("reduce_crossing_wall", new ConfigOptionBool(false));
     wxGetApp().get_tab(Preset::TYPE_PRINT)->update_dirty();
     wxGetApp().get_tab(Preset::TYPE_PRINT)->reload_config();
 
@@ -18129,7 +18201,6 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         plate->set_filament_maps(maps);
     }
 
-    const double base = 1.0, band = 5.0;
     auto join = [](const std::vector<std::string> &v) {
         std::string s;
         for (size_t i = 0; i < v.size(); ++i)
@@ -18152,16 +18223,19 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         obj->invalidate_bounding_box();
         obj->ensure_on_bed();
     };
-    auto add = [this, &place](const std::string &name, const indexed_triangle_set &its, const Vec2d &center, int ext,
-                              int walls) {
+    // Meshes are built in plate coordinates; the object lands where its mesh is. Volumes added to the object later
+    // (numbers cut through a base, the fin core) use the same coordinates.
+    auto add = [this, &place](const std::string &name, const indexed_triangle_set &its, int ext, int walls) {
         ModelObject *obj = model().add_object();
         obj->name        = name;
-        obj->add_volume(TriangleMesh(its));
+        TriangleMesh        mesh(its);
+        const BoundingBoxf3 bb = mesh.bounding_box();
+        obj->add_volume(std::move(mesh));
         obj->add_instance();
         obj->config.set_key_value("extruder", new ConfigOptionInt(ext));
         obj->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btNoBrim));
         obj->config.set_key_value("wall_loops", new ConfigOptionInt(walls));
-        place(obj, center);
+        place(obj, Vec2d(bb.center().x(), bb.center().y()));
         return obj;
     };
     auto test_object = [](ModelObject *obj, const std::string &spec) {
@@ -18171,35 +18245,47 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         if (!spec.empty())
             obj->config.set_key_value("calib_object_overrides", new ConfigOptionString(spec));
     };
-    const PaTowerLabelDims label_dims;
-    auto number_label = [&](int number, const Vec2d &center, int ext) {
-        const std::vector<std::string> lines{std::to_string(number)};
-        add("seamcal_label_" + std::to_string(number), make_pa_tower_label(lines, label_dims, pa_tower_label_size(lines, label_dims)),
-            center, ext, 2);
+    auto scarf_off = [](ModelObject *obj) {
+        obj->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
     };
-    const SeamcalTextDims text;
-    auto ruler = [&](const std::vector<std::string> &values, const Vec2d &center, int ext) {
-        double tw = 0.;
-        for (const std::string &v : values)
-            tw = std::max(tw, seamcal_text_width(seamcal_shown(v), text));
-        const double width = std::ceil(tw + 3.);
-        indexed_triangle_set its = its_make_cube(width, 3., base + band * values.size());
-        seamcal_add_scale(its, values, base, band, 0., width, 0., text);
-        add("seamcal_ruler", its, center, ext, 2);
+    // A number cut through the object's base, so a piece that breaks off still says which one it is.
+    auto cut = [](ModelObject *obj, const indexed_triangle_set &its) {
+        ModelVolume *v = obj->add_volume(TriangleMesh(its), ModelVolumeType::NEGATIVE_VOLUME);
+        v->name        = "number";
+    };
+    const SeamcalFlatDims number_dims;
+    // Ruler: upright slab 3 mm deep beside a row's +X end (the left end seen from behind), each band's value at that
+    // band's height on its back face, on a base tile that touches the row's base.
+    auto ruler = [&](const std::string &name, double x_row_end, double y_slab_back, double tile_y0, double tile_y1) {
+        const double width = ruler_width(req.bands), x0 = x_row_end + 2.;
+        indexed_triangle_set its = seamcal_moved(its_make_cube(width + 3., tile_y1 - tile_y0, base), x_row_end, tile_y0, 0.);
+        its_merge(its, seamcal_moved(its_make_cube(width, 3., height), x0, y_slab_back - 3., 0.));
+        seamcal_add_scale(its, req.bands, base, band, x0, width, y_slab_back, text, false, true);
+        add(name, its, extruder, 2);
+    };
+    // Tie bar across the gap between two rows' bases (base height only: the band layers are unchanged).
+    int  n_ties = 0;
+    auto tie    = [&](double x, double y0, double y1) {
+        add("seamcal_tie_" + std::to_string(++n_ties), seamcal_moved(its_make_cube(6., y1 - y0, base), x - 3., y0, 0.), extruder, 2);
     };
 
     if (req.print == 1 || req.print == 2) {
-        if (req.print == 2 && req.speeds.size() != 3)
-            return _u8L("Invalid seam & retraction test settings.");
-        // Tower: base plate 72 x 12 x 1.0 mm, three posts D10 mm 30 mm apart, hollow, 2 walls, outer wall first.
-        indexed_triangle_set tower = its_make_cube(72., 12., base);
-        for (double x : {6., 36., 66.})
-            its_merge(tower, seamcal_moved(its_make_cylinder(5., height, 2. * PI / 128.), x, 6., 0.));
+        // Two rows of three towers, 50 mm clear between the rows: towers 1-3 at the back, 4-6 at the front, 1 and 4 at the
+        // +X end. Tower: base plate 72 x 12 x 1.0 mm, three posts D10 mm 30 mm apart, hollow, 2 walls, scarf off (the
+        // restart and the leaving point at the back point), visited from +X to -X on every tower (a wipe moves toward
+        // the next post on all of them). Print 1 prints the outer wall last (it leaves from the visible face), print 2
+        // first (it restarts on it).
+        const double y_back = 190., y_front = 128.;
+        const double x0     = (x_min + x_max - row_w) / 2.;
         static const char *lift_name[3] = {"normal", "slope", "spiral"};
         static const char *lift_type[3] = {"Normal Lift", "Slope Lift", "Spiral Lift"};
         for (int t = 0; t < 6; ++t) {
-            const double y = 60. + 18. * t;
-            std::string  name, spec;
+            const double y  = t < 3 ? y_back : y_front;
+            const double tx = x0 + tower_w * (2 - t % 3);
+            indexed_triangle_set tower = seamcal_moved(its_make_cube(tower_w, tower_d, base), tx, y - tower_d / 2., 0.);
+            for (double px : {6., 36., 66.})
+                its_merge(tower, seamcal_moved(its_make_cylinder(5., height, 2. * PI / 128.), tx + px, y, 0.));
+            std::string name, spec;
             if (req.print == 1) {
                 name = "seamcal1_" + std::to_string(t + 1) + "_" + lift_name[t / 2] + "_wipe" + std::to_string(t % 2);
                 spec = "retraction_length=" + bands + ";z_hop_types=" + lift_type[t / 2] + ";wipe=" + std::to_string(t % 2);
@@ -18207,77 +18293,96 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
                 name = "seamcal2_" + std::to_string(t + 1) + "_der" + req.speeds[t / 2] + "_wbel" + std::to_string(t % 2);
                 spec = "retract_restart_extra=" + bands + ";deretraction_speed=" + req.speeds[t / 2];
             }
-            ModelObject *obj = add(name, tower, {128., y}, extruder, 2);
-            test_object(obj, spec);
-            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
+            ModelObject *obj = add(name, tower, extruder, 2);
+            test_object(obj, spec + ";order=-x");
+            scarf_off(obj);
+            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(req.print == 1 ? WallSequence::InnerOuter :
+                                                                                                          WallSequence::OuterInner));
             if (req.print == 2)
                 obj->config.set_key_value("wipe_before_external_loop", new ConfigOptionBool(t % 2 == 1));
-            const Vec2d lsize = pa_tower_label_size({std::to_string(t + 1)}, label_dims);
-            number_label(t + 1, {128. - 36. - 2. - lsize.x() / 2., y}, extruder);
+            // Number between the middle post and the -X post (right of the middle post seen from behind).
+            cut(obj, seamcal_flat_text(std::to_string(t + 1), tx + 51., y, base + 0.4, number_dims));
         }
-        ruler(req.bands, {190., 56.5}, extruder);
+        const double x_row_end = x0 + 3. * tower_w;
+        ruler("seamcal_ruler", x_row_end, y_back + 4.4, y_back - tower_d / 2., y_back + tower_d / 2.);
+        ruler("seamcal_ruler_2", x_row_end, y_front + 4.4, y_front - tower_d / 2., y_front + tower_d / 2.);
+        for (int k = 0; k < 3; ++k)
+            tie(x0 + tower_w * k + 21., y_front + tower_d / 2., y_back - tower_d / 2.);
         if (req.print == 1) {
-            // Comb: nine posts D6 x 11 mm in a row on a base, gaps 1..30 mm from the peg end, never retracting inside.
-            static const double gaps[8] = {1, 2, 3, 5, 8, 12, 20, 30};
-            double x = 3.;
-            indexed_triangle_set comb;
-            std::vector<double> xs{x};
-            for (double g : gaps)
-                xs.push_back(x += 6. + g);
-            const double length = xs.back() + 3.;
-            // Base as tall as the tower number labels (1.6 mm): the posts start where the layer tour no longer
-            // includes the labels, so the comb is entered at an end post (lower, it was entered at the middle post).
-            comb = its_make_cube(length, 8., 1.6);
+            // Comb, 50 mm in front of the front row: nine posts D4 x 11 mm, one wall, scarf off, so the nozzle leaves and
+            // lands on each post at its back point and the travel = the centre distance = the label; visited from the
+            // 5 mm end; never retracts inside. Base 1.6 mm (posts above it), travel labels cut through it behind the
+            // posts.
+            static const double travels[8] = {5, 6, 8, 10, 12, 16, 24, 34};
+            std::vector<double> xs{0.};
+            for (double t : travels)
+                xs.push_back(xs.back() + t);
+            const double length = xs.back() + 6., cx0 = 128. - length / 2. + 3., cy = 61., comb_base = 1.6;
+            indexed_triangle_set comb = seamcal_moved(its_make_cube(length, 14., comb_base), cx0 - 3., cy - 3., 0.);
             for (double px : xs)
-                its_merge(comb, seamcal_moved(its_make_cylinder(3., 11., 2. * PI / 96.), px, 4., 0.));
-            its_merge(comb, seamcal_moved(its_make_cube(4., 8., 5.), -4., 0., 0.)); // peg at the 1 mm end
-            ModelObject *obj = add("seamcal_comb", comb, {128., 215.}, extruder, 2);
-            test_object(obj, "retraction_minimum_travel=45");
-            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
+                its_merge(comb, seamcal_moved(its_make_cylinder(2., 11., 2. * PI / 64.), cx0 + px, cy, 0.));
+            ModelObject *obj = add("seamcal_comb", comb, extruder, 1);
+            test_object(obj, "retraction_minimum_travel=45;order=+x");
+            scarf_off(obj);
+            const SeamcalFlatDims label_dims{3.5, 6.0, 1.0, 1.0, 0.7};
+            indexed_triangle_set  labels;
+            for (size_t i = 0; i < 8; ++i)
+                its_merge(labels, seamcal_flat_text(std::to_string(int(travels[i])), cx0 + (xs[i] + xs[i + 1]) / 2., cy + 6.5,
+                                                    comb_base + 0.4, label_dims));
+            cut(obj, labels);
+            for (double dx : {-40., 40.})
+                tie(128. + dx, cy + 11., y_front - tower_d / 2.);
         }
     } else if (req.print == 3) {
-        // Six cylinders D20 mm, 3 walls, hollow, no base; the spec carries only the seam gap bands.
+        // Six cylinders D20 mm in one row at 30 mm pitch, 1 at the +X end, 3 walls, hollow, each on a base tile
+        // 30 x 32 mm (tiles touch) with its number cut through behind it. Spec: the seam gap bands and a minimum
+        // travel of 10 mm, so no hop between two walls of one cylinder retracts.
         const auto scarf_preset = print_config.option<ConfigOptionEnum<SeamScarfType>>("seam_slope_type");
         const SeamScarfType scarf = scarf_preset && scarf_preset->value != SeamScarfType::None ? scarf_preset->value : SeamScarfType::All;
         static const char *what[6] = {"scarf0_inward0", "scarf0_inward1", "scarf1_inward0", "scarf1_inward1", "order_inner_outer",
                                       "order_outer_inner"};
-        const indexed_triangle_set cyl = its_make_cylinder(10., height, 2. * PI / 128.);
+        const double x0 = (x_min + x_max - row_w) / 2., cy = 120.;
         for (int t = 0; t < 6; ++t) {
-            const Vec2d  c(98. + 30. * (t % 3), 100. + 40. * (t / 3));
-            ModelObject *obj = add("seamcal3_" + std::to_string(t + 1) + "_" + what[t], cyl, c, extruder, 3);
-            test_object(obj, "seam_gap=" + bands);
+            const double cx = x0 + 30. * (5 - t) + 15.;
+            indexed_triangle_set its = seamcal_moved(its_make_cylinder(10., height, 2. * PI / 128.), cx, cy, 0.);
+            its_merge(its, seamcal_moved(its_make_cube(30., 32., base), cx - 15., cy - 11., 0.));
+            ModelObject *obj = add("seamcal3_" + std::to_string(t + 1) + "_" + what[t], its, extruder, 3);
+            test_object(obj, "seam_gap=" + bands + ";retraction_minimum_travel=10");
             if (t < 4) {
                 obj->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(t >= 2 ? scarf : SeamScarfType::None));
                 obj->config.set_key_value("wipe_on_loops", new ConfigOptionBool(t % 2 == 1));
             } else
                 obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(t == 4 ? WallSequence::InnerOuter :
                                                                                                          WallSequence::OuterInner));
-            number_label(t + 1, {c.x(), c.y() - 16.}, extruder);
+            cut(obj, seamcal_flat_text(std::to_string(t + 1), cx, cy + 15.5, base + 0.4, number_dims));
         }
-        ruler(req.bands, {195., 80.}, extruder);
+        ruler("seamcal_ruler", x0 + 6. * 30., cy + 10., cy - 11., cy + 21.);
     } else {
-        if (req.bands2.size() != req.bands.size() || req.toolchange.size() != 2)
-            return _u8L("Invalid seam & retraction test settings.");
-        // Two cylinders D16 mm, 2 walls, outer wall first, 30 mm apart: filament 1 left, filament 2 right. Each
-        // carries its band values on a fin at its front (same object: a separate scale object would print first after
-        // a swap or last before one and take the restart or the swap-out values). The fin ends at the cylinder's top and
-        // has a solid core on every layer (modifier: 100 % infill over the fin), so every layer ends in the fin and
-        // every layer without a swap starts the seam after the same travel from the fin, in every band; a walls-only
-        // fin ended a layer in the fin only where the digits left gap infill.
+        // Two cylinders D16 mm, 2 walls, outer wall first, 30 mm apart: filament 1 left, filament 2 right. Each carries
+        // its band values on a fin sticking out to the side away from the other cylinder, values on the fin's back face
+        // (read from behind), its filament number on the fin's front face (same object: a separate scale object would
+        // print first after a swap or last before one and take the restart or the swap-out values). The fin ends at
+        // the cylinder's top and has a solid core on every layer (modifier: 100 % infill over the fin), so every layer
+        // ends in the fin and every layer without a swap starts the seam after the same travel from the fin (10 mm or
+        // more), in every band; a walls-only fin ended a layer in the fin only where the digits left gap infill.
+        const SeamcalTextDims number_text{3.0, 5.0, 0.9, 0.6, 0.6};
         for (int i = 0; i < 2; ++i) {
             const std::vector<std::string> &vals = i == 0 ? req.bands : req.bands2;
-            double tw = 0.;
-            for (const std::string &v : vals)
-                tw = std::max(tw, seamcal_text_width(v, text));
-            const double width = std::ceil(tw + 3.);
+            const double width = fin_width(vals);
             const double h     = base + band * vals.size();
-            indexed_triangle_set its = its_make_cylinder(8., h, 2. * PI / 128.);
-            its_merge(its, seamcal_moved(its_make_cube(width, 4., h), -width / 2., -11., 0.));
-            seamcal_add_scale(its, vals, base, band, -width / 2., width, -11., text, true);
-            ModelObject *obj = add("seamcal4_" + std::to_string(i + 1) + "_slot" + std::to_string(i + 1), its,
-                                   {113. + 30. * i, 128. - 1.5}, i + 1, 2);
-            // Core: from the fin's front (digits included) back to the cylinder's front, the fin's full width and height.
-            ModelVolume *core = obj->add_volume(TriangleMesh(seamcal_moved(its_make_cube(width + 2., 4., h), -width / 2. - 1., -12., 0.)),
+            const double cx = 113. + 30. * i, cy = 128.;
+            // Text area of the fin, x from fx to fx + width; the fin reaches 1 mm into the cylinder's wall.
+            const double fx = i == 0 ? cx - 8. - width : cx + 8.;
+            indexed_triangle_set its = seamcal_moved(its_make_cylinder(8., h, 2. * PI / 128.), cx, cy, 0.);
+            its_merge(its, seamcal_moved(its_make_cube(width + 1., 4., h), i == 0 ? fx : cx + 7., cy - 2., 0.));
+            seamcal_add_scale(its, vals, base, band, fx, width, cy + 2., text, true, true);
+            const std::string number = std::to_string(i + 1);
+            seamcal_add_text(its, number, fx + (width - seamcal_text_width(number, number_text)) / 2., (h - number_text.h) / 2.,
+                             cy - 2., number_text);
+            ModelObject *obj = add("seamcal4_" + std::to_string(i + 1) + "_slot" + std::to_string(i + 1), its, i + 1, 2);
+            // Core: the fin's full length out from the cylinder's side, both faces' digits included, full height.
+            ModelVolume *core = obj->add_volume(TriangleMesh(seamcal_moved(its_make_cube(width + 1., 6.2, h), i == 0 ? fx - 1. : fx,
+                                                                           cy - 3.1, 0.)),
                                                 ModelVolumeType::PARAMETER_MODIFIER);
             core->name = "fin core";
             core->config.set_key_value("sparse_infill_density", new ConfigOptionPercent(100));

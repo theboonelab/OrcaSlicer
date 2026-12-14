@@ -8298,7 +8298,18 @@ LayerResult GCode::process_layer(
                         for (size_t i = 0; i + 1 < islands.size(); ++i)
                             if (!islands[i].by_region.empty())
                                 island_order.emplace_back(i);
-                        if (island_order.size() > 1) {
+                        // Patched: a calibration spec's `order` visits the islands by x instead of chaining them.
+                        int calib_order_x = 0;
+                        if (m_calib_objects_active)
+                            if (auto spec_it = m_calib_specs.find(&instance_to_print.print_object); spec_it != m_calib_specs.end())
+                                calib_order_x = spec_it->second->order_x;
+                        if (island_order.size() > 1 && calib_order_x != 0) {
+                            const auto &lslices = layer_to_print.object_layer->lslices;
+                            std::stable_sort(island_order.begin(), island_order.end(), [&lslices, calib_order_x](size_t a, size_t b) {
+                                const coord_t xa = lslices[a].contour.centroid().x(), xb = lslices[b].contour.centroid().x();
+                                return calib_order_x > 0 ? xa < xb : xa > xb;
+                            });
+                        } else if (island_order.size() > 1) {
                             Points island_centroids;
                             island_centroids.reserve(island_order.size());
                             for (size_t i : island_order)
@@ -8885,6 +8896,13 @@ std::string GCode::calib_object_parse(const std::string &spec, const PrintConfig
         for (const std::string &t : texts)
             if (t.empty())
                 return fail("empty value");
+        if (key == "order") {
+            // Fixed island order (e.g. every tower swept the same way, a comb entered at its end post).
+            if (texts.size() != 1 || (texts.front() != "+x" && texts.front() != "-x"))
+                return fail("not +x or -x");
+            out.order_x = texts.front() == "+x" ? 1 : -1;
+            continue;
+        }
         if (key == "base" || key == "band" || key == "filament") {
             double v = 0.;
             if (texts.size() != 1 || !calib_number(texts.front(), v))
