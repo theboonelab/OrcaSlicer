@@ -346,6 +346,7 @@ public:
         double             band     = 5.0;
         int                filament = -1; // 0-based; -1 = whichever filament prints the object
         int                order_x  = 0;  // islands in order of x: +1 ascending, -1 descending, 0 chained from the nozzle
+        double             tail     = 0.; // mm the line goes on inside each outer loop above the base (0 = none)
         std::vector<Entry> entries;
         // Index into Entry::values for a height above the object's bottom; -1 = keep the print's value.
         int value_index(const Entry &entry, double z) const;
@@ -774,6 +775,7 @@ protected:
     std::vector<std::pair<std::string, std::shared_ptr<ConfigOption>>> m_calib_baseline;        // m_config
     std::vector<std::pair<std::string, std::shared_ptr<ConfigOption>>> m_calib_baseline_writer; // m_writer.config
     std::shared_ptr<ConfigOption>                                m_calib_seam_gap;  // seam_gap for the current instance
+    double                                                       m_calib_tail = 0.; // tail (mm) for the current instance
     void        calib_objects_init(const Print &print);
     std::string calib_object_apply(const PrintObject &object, const Layer *layer, unsigned int filament_id);
     // scaled G-code resolution

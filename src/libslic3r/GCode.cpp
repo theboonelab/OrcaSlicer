@@ -8915,6 +8915,17 @@ std::string GCode::calib_object_parse(const std::string &spec, const PrintConfig
             out.order_x = texts.front() == "+x" ? 1 : -1;
             continue;
         }
+        if (key == "tail") {
+            // After each outer loop above the base, the line goes on along the inside of the loop for this many mm, so
+            // the retraction that follows is away from the restart at the seam.
+            double v = 0.;
+            if (texts.size() != 1 || !calib_number(texts.front(), v))
+                return fail("not one number");
+            if (v < 0. || v > 50.)
+                return fail("not 0 to 50");
+            out.tail = v;
+            continue;
+        }
         if (key == "base" || key == "band" || key == "filament") {
             double v = 0.;
             if (texts.size() != 1 || !calib_number(texts.front(), v))
@@ -8974,6 +8985,7 @@ void GCode::calib_objects_init(const Print &print)
     m_calib_baseline.clear();
     m_calib_baseline_writer.clear();
     m_calib_seam_gap.reset();
+    m_calib_tail = 0.;
     for (const PrintObject *object : print.objects()) {
         const std::string &text = object->config().calib_object_overrides.value;
         if (calib_trim(text).empty())
@@ -9006,6 +9018,7 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
     for (const auto &[key, value] : m_calib_baseline_writer)
         m_writer.config.option(key)->set(value.get());
     m_calib_seam_gap.reset();
+    m_calib_tail = 0.;
 
     auto it = m_calib_specs.find(&object);
     if (it == m_calib_specs.end() || layer == nullptr)
@@ -9014,6 +9027,8 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
     if (spec.filament >= 0 && spec.filament != int(filament_id))
         return {};
     const double z      = layer->print_z - object.slicing_parameters().object_print_z_min;
+    if (z > spec.base + EPSILON)
+        m_calib_tail = spec.tail;
     const size_t column = get_filament_config_index(int(filament_id));
     std::string  applied;
     for (const CalibObjectSpec::Entry &entry : spec.entries) {
@@ -9327,6 +9342,107 @@ static std::unique_ptr<EdgeGrid::Grid> calculate_layer_edge_grid(const Layer& la
     return out;
 }
 
+// Patched: seam & retraction calibration (tail=<mm>). The line after an outer loop: from the loop's end straight onto a
+// track one line spacing inside the loop, level with the loop's start (the seam), then along that track in the printing
+// direction for `length_mm`, never more than once around. Empty when the loop has no room for a track inside it.
+static Polyline calib_tail_polyline(const ExtrusionPaths &paths, double length_mm)
+{
+    // The loop's outline with its arcs (arc fitting keeps only their end points) put back as short lines.
+    Polygon loop;
+    auto add = [&loop](const Point &pt) {
+        if (loop.points.empty() || loop.points.back() != pt)
+            loop.points.emplace_back(pt);
+    };
+    for (const ExtrusionPath &path : paths) {
+        const Points pts = path.polyline.to_polyline().points;
+        if (path.polyline.fitting_result.empty()) {
+            for (const Point &pt : pts)
+                add(pt);
+            continue;
+        }
+        for (const PathFittingData &fit : path.polyline.fitting_result) {
+            if (fit.start_point_index >= pts.size() || fit.end_point_index >= pts.size())
+                continue;
+            if (fit.path_type != EMovePathType::Arc_move_ccw && fit.path_type != EMovePathType::Arc_move_cw) {
+                for (size_t i = fit.start_point_index; i <= fit.end_point_index; ++i)
+                    add(pts[i]);
+                continue;
+            }
+            const Vec2d  c  = fit.arc_data.center.cast<double>();
+            const Vec2d  s  = pts[fit.start_point_index].cast<double>() - c;
+            const Vec2d  e  = pts[fit.end_point_index].cast<double>() - c;
+            const bool   cc = fit.path_type == EMovePathType::Arc_move_ccw;
+            double       a  = std::atan2(e.y(), e.x()) - std::atan2(s.y(), s.x());
+            if (cc && a <= 0.)
+                a += 2. * PI;
+            if (!cc && a >= 0.)
+                a -= 2. * PI;
+            const double r     = s.norm();
+            const int    steps = std::max(2, int(std::ceil(std::abs(a) * unscale<double>(r) / 0.2)));
+            const double a0    = std::atan2(s.y(), s.x());
+            for (int k = 0; k <= steps; ++k) {
+                const double t = a0 + a * k / steps;
+                add(k == steps ? pts[fit.end_point_index] : (c + r * Vec2d(std::cos(t), std::sin(t))).cast<coord_t>());
+            }
+        }
+    }
+    if (loop.points.size() > 1 && loop.points.front() == loop.points.back())
+        loop.points.pop_back();
+    if (loop.points.size() < 3)
+        return {};
+    const bool   ccw     = loop.is_counter_clockwise();
+    const double spacing = paths.back().width - paths.back().height * (1. - 0.25 * PI);
+    Polygon      outer   = loop;
+    outer.make_counter_clockwise();
+    Polygons inner = offset(outer, -float(scale_(spacing)));
+    if (inner.empty())
+        return {};
+    Polygon track = *std::max_element(inner.begin(), inner.end(),
+                                      [](const Polygon &a, const Polygon &b) { return std::abs(a.area()) < std::abs(b.area()); });
+    if (ccw)
+        track.make_counter_clockwise();
+    else
+        track.make_clockwise();
+    const Points &tp = track.points;
+    const size_t  n  = tp.size();
+    if (n < 3)
+        return {};
+    // The track point level with the seam: the start of the loop projected onto the track.
+    const Vec2d seam = paths.front().first_point().cast<double>();
+    size_t      seg  = 0;
+    Vec2d       foot = tp.front().cast<double>();
+    double      best = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < n; ++i) {
+        const Vec2d  a = tp[i].cast<double>(), b = tp[(i + 1) % n].cast<double>();
+        const Vec2d  ab = b - a;
+        const double l2 = ab.squaredNorm();
+        const double t  = l2 > 0. ? std::clamp((seam - a).dot(ab) / l2, 0., 1.) : 0.;
+        const Vec2d  p  = a + t * ab;
+        if (const double d = (p - seam).squaredNorm(); d < best) {
+            best = d;
+            seg  = i;
+            foot = p;
+        }
+    }
+    Polyline tail;
+    tail.points.emplace_back(paths.back().last_point());
+    tail.points.emplace_back(foot.cast<coord_t>());
+    double left = scale_(std::min(length_mm, unscale<double>(track.length()) - 1.));
+    Vec2d  cur  = foot;
+    for (size_t k = 1; k <= n && left > 0.; ++k) {
+        const Vec2d  next = tp[(seg + k) % n].cast<double>();
+        const double d    = (next - cur).norm();
+        if (d >= left) {
+            tail.points.emplace_back((cur + (next - cur) * (left / d)).cast<coord_t>());
+            break;
+        }
+        tail.points.emplace_back(next.cast<coord_t>());
+        left -= d;
+        cur = next;
+    }
+    return tail;
+}
+
 std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_ref,
                                 const std::string&                         description,
                                 double                                     speed,
@@ -9407,13 +9523,19 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
 
     // extrude along the path
     std::string gcode;
-    
+
+    // Patched: seam & retraction calibration (tail=<mm>): this outer loop goes on along its inside before it leaves.
+    const bool calib_tail = m_calib_tail > 0. && description == "perimeter" && !is_hole && !enable_seam_slope &&
+                            paths.front().role() == erExternalPerimeter;
+
     // Orca:
     // Port of "wipe inside before extruding an external perimeter" feature from super slicer
     // If region perimeters size not greater than or equal to 2, then skip the wipe inside move as we will extrude in mid air
     // as no neighbouring perimeter exists. If an internal perimeter exists, we should find 2 perimeters touching the de-retraction point
     // 1 - the currently printed external perimeter and 2 - the neighbouring internal perimeter.
-    if (m_config.wipe_before_external_loop.value && !paths.empty() && paths.front().size() > 1 && paths.back().size() > 1 && paths.front().role() == erExternalPerimeter && region_perimeters.size() > 1) {
+    // Patched: a one-wall calibration loop with a tail has no inner wall, but the layer below has its tail under the
+    // de-retraction point (the tail runs inside the loop's start), so the move inwards is made there too.
+    if (m_config.wipe_before_external_loop.value && !paths.empty() && paths.front().size() > 1 && paths.back().size() > 1 && paths.front().role() == erExternalPerimeter && (region_perimeters.size() > 1 || calib_tail)) {
         const bool is_full_loop_ccw = loop.polygon().is_counter_clockwise();
         bool is_hole_loop = (loop.loop_role() & ExtrusionLoopRole::elrHole) != 0;
         const double nozzle_diam = nozzle_diameter;
@@ -9471,7 +9593,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
         }
         // found 2 perimeters touching the de-retraction point. Its safe to deretract as the point will be
         // inside the model
-        if(discoveredTouchingLines > 1){
+        if(discoveredTouchingLines > 1 || calib_tail){
             // use extrude instead of travel_to_xy to trigger the unretract
             ExtrusionPath fake_path_wipe(Polyline3(Points3{Point3(pt), Point3(current_point)}), paths.front());
             fake_path_wipe.set_force_no_extrusion(true);
@@ -9562,6 +9684,18 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
         }
     }
 
+    // Patched: seam & retraction calibration (tail=<mm>). The line goes on from the loop's end along its inside, same
+    // role, flow and speed; the wipe (if on) runs back along the tail, and the retraction comes at the tail's end.
+    std::optional<ExtrusionPath> tail_path;
+    if (calib_tail) {
+        const Polyline tail = calib_tail_polyline(paths, m_calib_tail);
+        if (tail.points.size() >= 2) {
+            tail_path.emplace(Polyline3(tail), paths.back());
+            gcode += "; calib tail\n";
+            gcode += this->_extrude(*tail_path, description, speed_for_path(*tail_path));
+        }
+    }
+
     if (description == "perimeter") {
         m_processor.result().print_statistics.total_seam_gap_distance += static_cast<float>(seam_gap_distance_mm);
         m_processor.result().print_statistics.total_seam_scarf_distance += static_cast<float>(seam_scarf_distance_mm);
@@ -9569,6 +9703,12 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
 
     // Orca: share the post-extrusion nozzle position between wipe_inward and wipe_on_loops.
     const bool is_ccw = loop.is_counter_clockwise();
+
+    if (tail_path) {
+        if (m_wipe.enable && FILAMENT_CONFIG(wipe))
+            m_wipe.update_path(ExtrusionPaths{*tail_path}, true);
+        return gcode;
+    }
 
     std::optional<Point> wipe_on_loops_dest;
     if (m_config.wipe_on_loops.value && paths.back().role() == erExternalPerimeter &&

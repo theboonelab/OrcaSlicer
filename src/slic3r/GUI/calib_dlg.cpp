@@ -1220,15 +1220,16 @@ std::string seamcal_fmt(double v)
     return buf;
 }
 
-// Six values, the current one fourth from the bottom; shifted up so the lowest is at least `lowest`.
-wxString seamcal_steps(double current, double step, double lowest = -1e9)
+// Six values, the current one fourth from the lowest; shifted up so the lowest is at least `lowest`. Listed bottom band
+// first: lowest value at the bottom, or (descending) highest value at the bottom.
+wxString seamcal_steps(double current, double step, double lowest = -1e9, bool descending = false)
 {
     double low = current - 3. * step;
     if (low < lowest)
         low = lowest;
     wxString out;
     for (int k = 0; k < 6; ++k)
-        out += (k ? ", " : "") + seamcal_fmt(low + k * step);
+        out += (k ? ", " : "") + seamcal_fmt(low + (descending ? 5 - k : k) * step);
     return out;
 }
 
@@ -1281,7 +1282,7 @@ const wxString seamcal_legend[4] = {
     "Comb (in front, Travel distance threshold test): never retracts inside; the number between two posts is\n"
     "the travel between them in mm.\n"
     "Read the middle post of each tower.",
-    "Up the height: Extra length on restart, one band per value.\n"
+    "Up the height: Extra length on restart, one band per value (filled in highest at the bottom).\n"
     "Read it from behind. Towers 1-3 back row, 4-6 front row, left to right seen from behind:\n"
     "Deretraction speed x Wipe before external loop\n"
     "  1  low speed, off\n"
@@ -1290,6 +1291,8 @@ const wxString seamcal_legend[4] = {
     "  4  current speed, on\n"
     "  5  high speed, off\n"
     "  6  high speed, on\n"
+    "Each post is round with one wall. The nozzle restarts at the back point (the restart shows there), prints once\n"
+    "around, then goes on for 5 mm along the inside and retracts there, away from the restart.\n"
     "Read the seam line of the middle post of each tower.",
     "Up the height: Seam gap, one band per value (% of the nozzle diameter, or mm).\n"
     "Read it from behind. Cylinders 1-6 in one row, left to right seen from behind:\n"
@@ -1411,7 +1414,7 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
             break;
         }
         case 2: {
-            m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(cur(slot, "retract_restart_extra"), 0.04));
+            m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(cur(slot, "retract_restart_extra"), 0.04, -1e9, true));
             const double d = cur(slot, "deretraction_speed");
             m_tiExtra->GetTextCtrl()->SetValue(seamcal_fmt(std::round(0.6 * d)) + ", " + seamcal_fmt(d) + ", " +
                                                seamcal_fmt(std::round(1.6 * d)));

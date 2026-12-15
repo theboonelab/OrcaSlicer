@@ -18294,8 +18294,9 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         // at the corner, retracts there and travels straight to the next post's corner. A wipe re-traces the start of
         // the +X face (Orca wipes a loop along its beginning). Wipe on loops and wipe before external loop off: nothing
         // else moves the nozzle at the corner.
-        // Print 2: posts D10 mm, 2 walls, outer wall first (it restarts on the visible face), restart and leaving point
-        // at the back point.
+        // Print 2: posts D10 mm, one wall. The nozzle restarts at the back point, prints once around, then the line goes
+        // on for 5 mm along the inside (reserved key tail) and retracts there, away from the restart; the wipe (if on)
+        // runs back along that tail.
         const double y_back = 190., y_front = 128.;
         const double x0     = (x_min + x_max - row_w) / 2.;
         static const char *lift_name[3] = {"normal", "slope", "spiral"};
@@ -18314,9 +18315,9 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
                 spec = "retraction_length=" + bands + ";z_hop_types=" + lift_type[t / 2] + ";wipe=" + std::to_string(t % 2);
             } else {
                 name = "seamcal2_" + std::to_string(t + 1) + "_der" + req.speeds[t / 2] + "_wbel" + std::to_string(t % 2);
-                spec = "retract_restart_extra=" + bands + ";deretraction_speed=" + req.speeds[t / 2];
+                spec = "retract_restart_extra=" + bands + ";deretraction_speed=" + req.speeds[t / 2] + ";tail=5";
             }
-            ModelObject *obj = add(name, tower, extruder, req.print == 1 ? 1 : 2);
+            ModelObject *obj = add(name, tower, extruder, 1);
             test_object(obj, spec + ";order=-x");
             scarf_off(obj);
             if (req.print == 1) {
@@ -18325,7 +18326,6 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
                 obj->config.set_key_value("wipe_before_external_loop", new ConfigOptionBool(false));
                 obj->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
             } else {
-                obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
                 obj->config.set_key_value("wipe_before_external_loop", new ConfigOptionBool(t % 2 == 1));
             }
             // Number between the middle post and the -X post (right of the middle post seen from behind).
