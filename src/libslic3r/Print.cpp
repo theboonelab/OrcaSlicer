@@ -5417,13 +5417,6 @@ void Print::_make_wipe_tower()
         // in BBL machine, wipe tower is only use to prime extruder. So just use a global wipe volume.
         WipeTower wipe_tower(m_config, m_plate_index, m_origin, m_wipe_tower_data.tool_ordering.first_extruder(),
                              m_wipe_tower_data.tool_ordering.empty() ? 0.f : m_wipe_tower_data.tool_ordering.back().print_z, m_wipe_tower_data.tool_ordering.all_extruders());
-        // Orca: the tower's first-layer flow follows the user's first-layer flow ratio (BBS reads
-        // its initial_layer_flow_ratio here — STUDIO-14254; first_layer_flow_ratio is Orca's analog,
-        // default 1.0 in both). Honor the set_other_flow_ratios gate that governs the option
-        // everywhere else.
-        wipe_tower.set_first_layer_flow_ratio(m_default_object_config.set_other_flow_ratios
-                                                  ? float(m_default_region_config.first_layer_flow_ratio)
-                                                  : 1.f);
         wipe_tower.set_has_tpu_filament(this->has_tpu_filament());
         // Per-layer filament->nozzle grouping. sort_and_build_data() above publishes it on the Print
         // for by-layer prints; by-object prints publish only later (psSkirtBrim), so fall back to the
@@ -5432,6 +5425,29 @@ void Print::_make_wipe_tower()
         const MultiNozzleUtils::LayeredNozzleGroupResult &nozzle_group_result =
             print_group_result ? *print_group_result : m_wipe_tower_data.tool_ordering.get_layered_nozzle_group_result();
         wipe_tower.set_nozzle_group_result(nozzle_group_result);
+        {
+            // Orca: the tower's first-layer flow follows the user's first-layer flow ratio (BBS reads
+            // its initial_layer_flow_ratio here — STUDIO-14254; first_layer_flow_ratio is Orca's analog,
+            // default 1.0 in both).
+            // Patched (flow ratio split): each tool takes the Build plate flow ratio of its nozzle on the
+            // first layer, whether or not set_other_flow_ratios is enabled. The nozzle is resolved from the
+            // group result above, as get_nozzle_config_index() does, since by-object prints have not
+            // published it on the Print yet.
+            const ConfigOptionFloatsNullable &plate_flow_ratio = m_default_region_config.first_layer_flow_ratio;
+            std::vector<float> first_layer_flow_ratios;
+            for (unsigned int tool = 0; tool < number_of_extruders; ++tool) {
+                int  variant_index = 0;
+                auto nozzle_info   = nozzle_group_result.get_nozzle_for_filament(int(tool), 0);
+                if (nozzle_info.has_value())
+                    variant_index = get_config_index_base(nozzle_info->volume_type,
+                                                          ExtruderType(m_config.extruder_type.get_at(nozzle_info->extruder_id)),
+                                                          nozzle_info->extruder_id + 1,
+                                                          m_default_region_config.print_extruder_variant.values,
+                                                          m_default_region_config.print_extruder_id.values);
+                first_layer_flow_ratios.emplace_back(float(plate_flow_ratio.get_at(variant_index)));
+            }
+            wipe_tower.set_first_layer_flow_ratios(first_layer_flow_ratios);
+        }
         {
             // Orca: acceleration options are object-scope (PrintConfig members in BBS), so resolve
             // the per-variant columns here; initial_layer_travel_acceleration is FloatOrPercent

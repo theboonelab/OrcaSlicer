@@ -6705,10 +6705,21 @@ DynamicConfig GCode::timelapse_gcode_config(const Print &print, coordf_t print_z
 // fill inside the walls becomes a zigzag at the Initial layer line width and the island prints its fill first.
 namespace support_contact {
 
+// Patched (flow ratio split): support_contact_flow_ratio is per nozzle; the lines are split when any nozzle's ratio is
+// above 0 (nil counts as 0), and only that nozzle's lines take it (see GCode::_extrude_piece()).
+static bool flow_ratio_active(const PrintObjectConfig &config)
+{
+    const ConfigOptionFloatsNullable &ratio = config.support_contact_flow_ratio;
+    for (size_t i = 0; i < ratio.size(); ++ i)
+        if (! ratio.is_nil(i) && ratio.get_at(i) > 0.)
+            return true;
+    return false;
+}
+
 // Any of the support contact settings other than support_contact_rectilinear is set.
 static bool settings_active(const PrintObjectConfig &config)
 {
-    return config.support_contact_speed.value > 0. || config.support_contact_flow_ratio.value > 0. ||
+    return config.support_contact_speed.value > 0. || flow_ratio_active(config) ||
         config.support_contact_initial_line_width.value || config.support_contact_infill_first.value;
 }
 
@@ -7657,7 +7668,8 @@ LayerResult GCode::process_layer(
             const bool               contact_layer  = ! contact_area.empty() && ! support_contact::raft_contact_layer(layer);
             const bool               contact_width  = contact_layer && object_config.support_contact_initial_line_width.value;
             std::optional<support_contact::Boundary> contact_boundary;
-            if (contact_layer && (object_config.support_contact_speed.value > 0. || object_config.support_contact_flow_ratio.value > 0.))
+            // Patched (flow ratio split): split when any nozzle's contact flow ratio is set.
+            if (contact_layer && (object_config.support_contact_speed.value > 0. || support_contact::flow_ratio_active(object_config)))
                 contact_boundary.emplace(contact_area);
             // Patched (support_contact_infill_first): islands resting partly on the support interface print their fill first.
             std::vector<bool> island_infill_first(n_slices + 1, false);
@@ -10285,22 +10297,26 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     auto _mm3_per_mm = path.mm3_per_mm * this->config().print_flow_ratio;
     _mm3_per_mm *= filament_flow_ratio;
 
-    // Patched (raft_contact_bottom_flow): on an object's first layer on a raft, every object line (walls, gap fill, any
-    // fill but ironing) takes the Bottom surface flow ratio in place of its own role ratio, as the bottom surface does.
-    const bool raft_contact_flow = m_config.raft_contact_bottom_flow.value && this->object_layer_over_raft() &&
-        (is_perimeter(path.role()) || path.role() == erGapFill || (is_infill(path.role()) && path.role() != erIroning));
-    // Patched (support_contact_flow_ratio): a piece of an object line resting directly on the support interface (marked at
-    // export, see support_contact::split_path()) takes this flow ratio in place of its own role and scarf flow ratios.
-    const bool support_contact_flow = path.support_contact && m_config.support_contact_flow_ratio.value > 0.;
+    // Patched (flow ratio split): every line on the first layer but brim, skirt and ironing takes the nozzle's Build plate
+    // flow ratio in place of its own role and scarf flow ratios, whether or not set_other_flow_ratios is enabled.
+    const bool plate_flow = path_on_first_layer && path.role() != erBrim && path.role() != erSkirt && path.role() != erIroning;
+    // Patched (flow ratio split): off the first layer, the nozzle's Raft/interface contact flow ratio (0 = off) takes their
+    // place on an object's first layer on a raft (walls, gap fill, any fill but ironing) and on a piece of an object line
+    // resting directly on the support interface (marked at export, see support_contact::split_path()).
+    const double contact_ratio = NOZZLE_CONFIG(support_contact_flow_ratio);
+    const bool   contact_flow  = ! plate_flow && contact_ratio > 0. &&
+        ((this->object_layer_over_raft() &&
+          (is_perimeter(path.role()) || path.role() == erGapFill || (is_infill(path.role()) && path.role() != erIroning))) ||
+         path.support_contact);
 
-    if (support_contact_flow) {
-        _mm3_per_mm *= m_config.support_contact_flow_ratio.value;
-    } else if (raft_contact_flow) {
-        _mm3_per_mm *= m_config.bottom_solid_infill_flow_ratio;
+    if (plate_flow) {
+        _mm3_per_mm *= NOZZLE_CONFIG(first_layer_flow_ratio);
+    } else if (contact_flow) {
+        _mm3_per_mm *= contact_ratio;
     } else if (path.role() == erTopSolidInfill) {
         _mm3_per_mm *= NOZZLE_CONFIG(top_solid_infill_flow_ratio);
     } else if (path.role() == erBottomSurface) {
-        _mm3_per_mm *= m_config.bottom_solid_infill_flow_ratio;
+        _mm3_per_mm *= NOZZLE_CONFIG(bottom_solid_infill_flow_ratio);
     } else if (path.role() == erInternalBridgeInfill) {
         _mm3_per_mm *= m_config.internal_bridge_flow;
     } else if (path.role() == erBrim) {
@@ -10310,8 +10326,8 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     }
 
     if (m_config.set_other_flow_ratios) {
-        if (raft_contact_flow || support_contact_flow) {
-            // Patched (raft_contact_bottom_flow, support_contact_flow_ratio): already set above.
+        if (plate_flow || contact_flow) {
+            // Patched (flow ratio split): already set above.
         } else if (path.role() == erExternalPerimeter) {
             _mm3_per_mm *= m_config.outer_wall_flow_ratio;
         } else if (path.role() == erPerimeter) {
@@ -10328,11 +10344,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
             _mm3_per_mm *= m_config.support_flow_ratio;
         } else if (path.role() == erSupportMaterialInterface) {
             _mm3_per_mm *= m_config.support_interface_flow_ratio;
-        }
-
-        // Additionally, adjust the value if we are on the first layer (except for brims and skirts)
-        if (path_on_first_layer && (path.role() != erBrim && path.role() != erSkirt)) {
-            _mm3_per_mm *= m_config.first_layer_flow_ratio;
         }
     }
 

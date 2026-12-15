@@ -1112,9 +1112,12 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     toggle_field("support_base_block_gap", have_support_material &&
                  (config->opt_float("support_base_block_size") > 0 || config->opt_float("support_base_opening_width") > 0), -1,
                  !have_support_material ? support_reason : _L("Set Base block size or Base cut at openings above zero to edit this setting."));
-    for (auto el : { "support_contact_rectilinear", "support_contact_speed", "support_contact_flow_ratio",
+    for (auto el : { "support_contact_rectilinear", "support_contact_speed",
                      "support_contact_initial_line_width", "support_contact_infill_first" })
         toggle_field(el, have_support_material, -1, support_reason);
+    // Patched (flow ratio split): the per-nozzle contact ratio applies on supports or on a raft (have_support_material
+    // counts raft layers).
+    toggle_field("support_contact_flow_ratio", have_support_material, variant_index, support_reason);
     toggle_line("support_top_contact_expansion", !support_is_tree, -1, _L("Tree supports do not use Normal support expansion."));
     toggle_field("support_top_contact_expansion", have_support_material && config->opt_float("support_expansion") > 0, -1,
                  !have_support_material ? support_reason : _L("Set Normal support expansion above zero to edit this setting."));
@@ -1155,7 +1158,6 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
                 !have_raft ? _L("Add raft layers to show raft contact distance.") : _L("Raft contact distance is unavailable when the top support Z distance is zero."));
     // Orca:Hide raft expansion when raft is not enabled
     toggle_line("raft_expansion", have_raft, -1, _L("Add raft layers to show raft expansion."));
-    toggle_line("raft_contact_bottom_flow", have_raft, -1, _L("Add raft layers to show this setting."));
     toggle_line("raft_contact_infill_first", have_raft, -1, _L("Add raft layers to show this setting."));
     toggle_line("raft_contact_initial_line_width", have_raft, -1, _L("Add raft layers to show this setting."));
     toggle_line("raft_contact_first_layer_height", have_raft, -1, _L("Add raft layers to show this setting."));
@@ -1262,7 +1264,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     toggle_line("max_travel_detour_distance", have_avoid_crossing_perimeters, -1, _L("Enable avoiding crossing walls to edit the maximum travel detour distance."));
 
     bool has_set_other_flow_ratios = config->opt_bool("set_other_flow_ratios");
-    for (auto el : {"first_layer_flow_ratio", "outer_wall_flow_ratio", "inner_wall_flow_ratio", "overhang_flow_ratio", "sparse_infill_flow_ratio", "internal_solid_infill_flow_ratio", "gap_fill_flow_ratio", "support_flow_ratio", "support_interface_flow_ratio"})
+    // Patched (flow ratio split): first_layer_flow_ratio no longer depends on set_other_flow_ratios.
+    for (auto el : {"outer_wall_flow_ratio", "inner_wall_flow_ratio", "overhang_flow_ratio", "sparse_infill_flow_ratio", "internal_solid_infill_flow_ratio", "gap_fill_flow_ratio", "support_flow_ratio", "support_interface_flow_ratio"})
         toggle_line(el, has_set_other_flow_ratios, -1, _L("Enable setting other flow ratios to use this setting."));
 
     bool has_overhang_speed = config->opt_bool_nullable("enable_overhang_speed", variant_index);

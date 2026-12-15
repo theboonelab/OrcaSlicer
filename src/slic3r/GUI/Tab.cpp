@@ -3128,9 +3128,11 @@ void TabPrint::build()
         optgroup->append_single_option_line("wall_direction", "quality_settings_wall_and_surfaces#wall-loop-direction");
         optgroup->append_single_option_line("print_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio");
         optgroup->append_single_option_line("top_solid_infill_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio", 0);
-        optgroup->append_single_option_line("bottom_solid_infill_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio");
+        // Patched (flow ratio split): the per-nozzle bottom surface, build plate and raft/interface contact ratios.
+        optgroup->append_single_option_line("bottom_solid_infill_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio", 0);
+        optgroup->append_single_option_line("first_layer_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio", 0);
+        optgroup->append_single_option_line("support_contact_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio", 0);
         optgroup->append_single_option_line("set_other_flow_ratios", "quality_settings_wall_and_surfaces#surface-flow-ratio");
-        optgroup->append_single_option_line("first_layer_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio");
         optgroup->append_single_option_line("outer_wall_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio");
         optgroup->append_single_option_line("inner_wall_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio");
         optgroup->append_single_option_line("overhang_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio");
@@ -3341,7 +3343,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("raft_layer_height", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_distance", "support_settings_raft");
         optgroup->append_single_option_line("raft_expansion", "support_settings_raft");
-        optgroup->append_single_option_line("raft_contact_bottom_flow", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_infill_first", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_initial_line_width", "support_settings_raft");
         optgroup->append_single_option_line("raft_contact_first_layer_height", "support_settings_raft");
@@ -3387,7 +3388,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("support_base_min_width", "support_settings_advanced#supportobject-xy-distance");
         optgroup->append_single_option_line("support_contact_rectilinear", "support_settings_advanced#supportobject-xy-distance");
         optgroup->append_single_option_line("support_contact_speed", "support_settings_advanced#supportobject-xy-distance");
-        optgroup->append_single_option_line("support_contact_flow_ratio", "support_settings_advanced#supportobject-xy-distance");
         optgroup->append_single_option_line("support_contact_initial_line_width", "support_settings_advanced#supportobject-xy-distance");
         optgroup->append_single_option_line("support_contact_infill_first", "support_settings_advanced#supportobject-xy-distance");
         optgroup->append_single_option_line("bridge_no_support", "support_settings_advanced#dont-support-bridges");

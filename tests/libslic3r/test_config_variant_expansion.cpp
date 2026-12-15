@@ -898,3 +898,28 @@ TEST_CASE("The mixed filament metadata is sized to the filament count", "[Config
     REQUIRE(config.option<ConfigOptionBools>("filament_is_mixed")->values == std::vector<unsigned char>({false, false, false, false}));
     REQUIRE(config.option<ConfigOptionStrings>("filament_mixed_components")->values == std::vector<std::string>({"", "", "", ""}));
 }
+
+// Presets and projects saved before these flow ratios were per nozzle store a single value.
+TEST_CASE("A flow ratio saved as a single value applies to every nozzle", "[Config]")
+{
+    const std::string key = GENERATE(as<std::string>{}, "first_layer_flow_ratio", "bottom_solid_infill_flow_ratio",
+                                     "support_contact_flow_ratio");
+    INFO(key);
+    DynamicPrintConfig config = make_hybrid_printer_config();
+    add_print_variant_columns(config);
+    ConfigSubstitutionContext ctxt(ForwardCompatibilitySubstitutionRule::Disable);
+    config.set_deserialize(key, "1.6", ctxt);
+
+    std::vector<std::vector<NozzleVolumeType>> nozzle_volume_types;
+    const int extruder_count = 2;
+    const int count          = config.get_extruder_nozzle_volume_count(extruder_count, nozzle_volume_types);
+    REQUIRE(count == 3);
+    config.update_values_to_printer_extruders(config, extruder_count, count, nozzle_volume_types, print_options_with_variant,
+                                              "print_extruder_id", "print_extruder_variant");
+
+    const auto *ratio = config.option<ConfigOptionFloatsNullable>(key);
+    REQUIRE(ratio != nullptr);
+    REQUIRE(ratio->values.size() == 3);
+    for (double value : ratio->values)
+        CHECK(value == Catch::Approx(1.6));
+}

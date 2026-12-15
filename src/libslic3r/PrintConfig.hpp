@@ -1310,7 +1310,6 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,               raft_first_layer_expansion))
     ((ConfigOptionInt,                 raft_layers))
     // Patched: an object's first layer on a raft.
-    ((ConfigOptionBool,                raft_contact_bottom_flow))
     ((ConfigOptionBool,                raft_contact_infill_first))
     ((ConfigOptionBool,                raft_contact_initial_line_width))
     ((ConfigOptionFloat,               raft_contact_first_layer_height))
@@ -1384,7 +1383,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                support_contact_rectilinear))
     // Patched: object lines resting directly on support interface above the raft-contact layer.
     ((ConfigOptionFloat,               support_contact_speed))
-    ((ConfigOptionFloat,               support_contact_flow_ratio))
+    // Patched (flow ratio split): per nozzle, also on an object's first layer on a raft.
+    ((ConfigOptionFloatsNullable,      support_contact_flow_ratio))
     ((ConfigOptionBool,                support_contact_initial_line_width))
     ((ConfigOptionBool,                support_contact_infill_first))
     ((ConfigOptionBool,                support_ironing))
@@ -1623,7 +1623,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatsOrPercentsNullable, small_support_perimeter_speed))
     ((ConfigOptionFloatsNullable,           small_support_perimeter_threshold))
     ((ConfigOptionFloatsNullable,       top_solid_infill_flow_ratio))
-    ((ConfigOptionFloat,                bottom_solid_infill_flow_ratio))
+    // Patched (flow ratio split): per nozzle.
+    ((ConfigOptionFloatsNullable,       bottom_solid_infill_flow_ratio))
     ((ConfigOptionFloatOrPercent,       infill_anchor))
     ((ConfigOptionFloatOrPercent,       infill_anchor_max))
 
@@ -1646,7 +1647,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<WallDirection>,  wall_direction))
 
     // Orca: other flow ratios (available for overriding, if set_other_flow_ratios is enabled)
-    ((ConfigOptionFloat,                first_layer_flow_ratio))
+    // Patched (flow ratio split): per nozzle, used whether or not set_other_flow_ratios is enabled.
+    ((ConfigOptionFloatsNullable,       first_layer_flow_ratio))
     ((ConfigOptionFloat,                outer_wall_flow_ratio))
     ((ConfigOptionFloat,                inner_wall_flow_ratio))
     ((ConfigOptionFloat,                overhang_flow_ratio))

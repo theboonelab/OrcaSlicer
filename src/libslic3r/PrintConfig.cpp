@@ -1767,15 +1767,19 @@ void PrintConfigDef::init_fff_params()
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsNullable{1});
 
-    def = this->add("bottom_solid_infill_flow_ratio", coFloat);
+    // Patched (flow ratio split): per nozzle; first-layer and raft/interface contact bottom surfaces take their own ratios.
+    def = this->add("bottom_solid_infill_flow_ratio", coFloats);
     def->label = L("Bottom surface flow ratio");
     def->category = L("Advanced");
-    def->tooltip = L("This factor affects the amount of material for bottom solid infill.\n\n"
+    def->tooltip = L("This factor affects the amount of material for bottom solid infill, set per nozzle. It applies to every bottom "
+                     "surface except those on the first layer, which use the Build plate flow ratio, and those on a raft or support "
+                     "interface, which use the Raft/interface contact flow ratio when it is above 0.\n\n"
                      "The actual bottom solid infill flow used is calculated by multiplying this value with the filament flow ratio, and if set, the object's flow ratio.");
     def->min = 0;
     def->max = 2;
     def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(1));
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
 
     def = this->add("set_other_flow_ratios", coBool);
     def->label = L("Set other flow ratios");
@@ -1784,15 +1788,20 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
-    def = this->add("first_layer_flow_ratio", coFloat);
-    def->label = L("First layer flow ratio");
+    // Patched (flow ratio split): per nozzle, used in place of the role ratios on the first layer.
+    def = this->add("first_layer_flow_ratio", coFloats);
+    def->label = L("Build plate flow ratio");
     def->category = L("Advanced");
-    def->tooltip = L("This factor affects the amount of material on the first layer for the extrusion path roles listed in this section.\n\n"
-                     "For the first layer, the actual flow ratio for each path role (does not affect brims and skirts) will be multiplied by this value.");
+    def->tooltip = L("Flow ratio of every line printed on the first layer, directly on the build plate, set per nozzle: walls, gap fill, "
+                     "bottom surface, solid and sparse infill, top surface, support and raft. It is used in place of the line's own flow "
+                     "ratio (Bottom surface flow ratio, Top surface flow ratio, the \"Set other flow ratios\" ratios, scarf joint flow "
+                     "ratio) and does not depend on \"Set other flow ratios\". Brim, skirt and ironing keep their own flow ratios.\n\n"
+                     "The actual flow used is calculated by multiplying this value with the filament flow ratio, and if set, the object's flow ratio.");
     def->min = 0;
     def->max = 2;
     def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(1));
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
 
     def = this->add("outer_wall_flow_ratio", coFloat);
     def->label = L("Outer wall flow ratio");
@@ -6096,14 +6105,6 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(1.5));
 
     // Patched: an object's first layer on a raft.
-    def = this->add("raft_contact_bottom_flow", coBool);
-    def->label = L("Bottom surface flow on raft contact");
-    def->category = L("Support");
-    def->tooltip = L("On an object's first layer on a raft, every line of the object (walls, gap fill and all fill) prints with the "
-                     "Bottom surface flow ratio instead of its own flow ratio, as the bottom surface does. Other layers are unchanged.");
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionBool(false));
-
     def = this->add("raft_contact_infill_first", coBool);
     def->label = L("Fill before walls on raft contact");
     def->category = L("Support");
@@ -7554,16 +7555,21 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.));
 
-    def = this->add("support_contact_flow_ratio", coFloat);
-    def->label = L("Flow ratio on support contact");
+    // Patched (flow ratio split): per nozzle; also covers an object's first layer on a raft.
+    def = this->add("support_contact_flow_ratio", coFloats);
+    def->label = L("Raft/interface contact flow ratio");
     def->category = L("Support");
-    def->tooltip = L("Flow ratio of every object line where an object layer rests directly on the support interface, in place of "
-                     "its own flow ratio; 0 keeps the usual flow ratios. The first object layer on a raft uses the raft contact "
-                     "settings instead.");
+    def->tooltip = L("Flow ratio of object lines printed on a raft or support interface, set per nozzle: every wall, gap fill and fill "
+                     "line (but ironing) of an object's first layer on a raft, and every piece of an object line resting directly on "
+                     "the support interface. It is used in place of the line's own flow ratio (Bottom surface flow ratio, Top surface "
+                     "flow ratio, the \"Set other flow ratios\" ratios, scarf joint flow ratio); 0 turns it off, and the lines keep "
+                     "their own flow ratios.\n\n"
+                     "The actual flow used is calculated by multiplying this value with the filament flow ratio, and if set, the object's flow ratio.");
     def->min = 0;
     def->max = 2;
     def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(0.));
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{0.});
 
     def = this->add("support_contact_initial_line_width", coBool);
     def->label = L("Initial layer line width on support contact");
@@ -10274,6 +10280,8 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         "belt_slice_rotation_global", "preslice_remap_x", "preslice_remap_y", "preslice_remap_z", "preslice_remap_global",
         "belt_support_z_offset_mode", "first_layer_plane", "first_layer_plane_offset",
         "belt_preslice_global", "gcode_back_transform", "belt_support_floor_mode", "first_layer_plane_thickness",
+        // Patched (flow ratio split): superseded by the per-nozzle support_contact_flow_ratio.
+        "raft_contact_bottom_flow",
     };
 
     if (ignore.find(opt_key) != ignore.end()) {
@@ -10396,7 +10404,11 @@ std::set<std::string> print_options_with_variant = {
     "default_junction_deviation",
     "print_extruder_id", //coInts
     "print_extruder_variant", //coStrings
-    "top_solid_infill_flow_ratio"
+    "top_solid_infill_flow_ratio",
+    // Patched (flow ratio split): per-nozzle flow ratios.
+    "bottom_solid_infill_flow_ratio",
+    "first_layer_flow_ratio",
+    "support_contact_flow_ratio"
 };
 
 std::set<std::string> filament_options_with_variant = {

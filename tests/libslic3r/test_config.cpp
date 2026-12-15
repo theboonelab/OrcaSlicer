@@ -1570,6 +1570,15 @@ TEST_CASE("silent_mode is no longer saved and is dropped on load", "[Config]") {
     CHECK(ctxt.unrecogized_keys == std::vector<std::string>{"silent_mode"});
 }
 
+TEST_CASE("raft_contact_bottom_flow is dropped on load", "[Config]") {
+    // Presets and projects saved before support_contact_flow_ratio replaced it still carry it.
+    ConfigSubstitutionContext ctxt(ForwardCompatibilitySubstitutionRule::Disable);
+    DynamicPrintConfig        config;
+    config.set_deserialize("raft_contact_bottom_flow", "1", ctxt);
+    CHECK_FALSE(config.has("raft_contact_bottom_flow"));
+    CHECK(ctxt.unrecogized_keys == std::vector<std::string>{"raft_contact_bottom_flow"});
+}
+
 TEST_CASE("handle_legacy migrates every IDEX/IQEX key testers already have", "[Config]") {
     // Three eras of saved profiles: the feature shipped as iXex (is_ixex + ixex_*), the clearance
     // pair was renamed to say what it measures, then the whole prefix became imex_. Driven from the
