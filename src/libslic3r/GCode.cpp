@@ -11737,7 +11737,14 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
 {
     if (travel.length() < scale_(FILAMENT_CONFIG(retraction_minimum_travel))) {
         // skip retraction if the move is shorter than the configured threshold
-        return false;
+        // Patched: unless it crosses space where no filament goes on this layer (a gap, a hole, outside the part):
+        // leaving the layer's printed area (grown by 0.1 mm for fuzzy skin and rounding) always retracts.
+        // Object and support travels only: skirt, brim and wipe tower travels run in plate coordinates, which
+        // don't match m_layer's slices.
+        const bool layer_frame = m_layer != nullptr && role != erSkirt && role != erBrim && role != erWipeTower &&
+                                 role != erMixed && role != erCustom && role != erNone;
+        if (! layer_frame || ! m_retract_when_crossing_perimeters.travel_crosses_empty_space(*m_layer, travel, scaled<coord_t>(0.1)))
+            return false;
     }
 
     //BBS: input travel polyline must be in current plate coordinate system
