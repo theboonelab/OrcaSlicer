@@ -1069,7 +1069,9 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 const bool is_thick_bridge = surface.is_bridge() && (surface.is_internal_bridge() ? object_config.thick_internal_bridges : object_config.thick_bridges);
 				params.flow   = params.bridge ?
 					//Orca: enable thick bridge based on config
-					layerm.bridging_flow(extrusion_role, is_thick_bridge) :
+					// Patched (one flow ratio per move): only (external) bridge infill bakes the bridge flow ratio into its volume;
+					// internal bridges take the Internal bridge flow ratio at export.
+					layerm.bridging_flow(extrusion_role, is_thick_bridge, params.extrusion_role == erBridgeInfill) :
 					layerm.flow(extrusion_role, (surface.thickness == -1) ? layer.height : surface.thickness);
 
 				params.role_speed = 0;

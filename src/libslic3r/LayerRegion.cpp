@@ -60,7 +60,7 @@ Flow LayerRegion::flow(FlowRole role, double layer_height) const
     return m_region->flow(object, role, layer_height, first_layer);
 }
 
-Flow LayerRegion::bridging_flow(FlowRole role, bool thick_bridge) const
+Flow LayerRegion::bridging_flow(FlowRole role, bool thick_bridge, bool apply_bridge_flow_ratio) const
 {
     const PrintRegion       &region         = this->region();
     const PrintRegionConfig &region_config  = region.config();
@@ -71,7 +71,8 @@ Flow LayerRegion::bridging_flow(FlowRole role, bool thick_bridge) const
     const ConfigOptionFloatOrPercent& bridge_width_opt = region_config.bridge_line_width;
     const double                      bridge_width      = bridge_width_opt.get_abs_value(nozzle_diameter);
     const bool                        has_bridge_width  = bridge_width > 0.;
-    const double                      bridge_flow_ratio = region_config.bridge_flow;
+    // Patched (one flow ratio per move): a ratio of 1 leaves the thread diameter and the cross section as they are.
+    const double                      bridge_flow_ratio = apply_bridge_flow_ratio ? region_config.bridge_flow.value : 1.;
 
     if (thick_bridge) {
         // The old Slic3r way (different from all other slicers): Use rounded extrusions.
@@ -162,7 +163,8 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
 
     g.layer_id              = (int)this->layer()->id();
     g.ext_perimeter_flow    = this->flow(frExternalPerimeter);
-    g.overhang_flow         = this->bridging_flow(frPerimeter, object_config.thick_bridges);
+    // Patched (one flow ratio per move): overhang walls take the Overhang flow ratio (or none) at export, never the bridge flow ratio.
+    g.overhang_flow         = this->bridging_flow(frPerimeter, object_config.thick_bridges, false);
     g.solid_infill_flow     = this->flow(frSolidInfill);
 
     // Cumulative sum of polygons over all the regions, less what the lower layer could not print.

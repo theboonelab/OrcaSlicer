@@ -10491,43 +10491,49 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
           (is_perimeter(path.role()) || path.role() == erGapFill || (is_infill(path.role()) && path.role() != erIroning))) ||
          path.support_contact);
 
+    // Patched (one flow ratio per move): a move takes exactly one flow ratio on top of the print and filament flow ratios,
+    // the first that applies: Build plate, Raft/interface contact, the role's own ratio, else 1. Overhang walls and internal
+    // bridges carry no bridge flow ratio in their volume; bridge infill carries it baked in (LayerRegion::bridging_flow()),
+    // so it is that line's own ratio and is divided out when the Build plate or contact flow ratio takes its place.
+    double flow_ratio = 1.;
     if (plate_flow) {
-        _mm3_per_mm *= NOZZLE_CONFIG(first_layer_flow_ratio);
+        flow_ratio = NOZZLE_CONFIG(first_layer_flow_ratio);
     } else if (contact_flow) {
-        _mm3_per_mm *= contact_ratio;
+        flow_ratio = contact_ratio;
     } else if (path.role() == erTopSolidInfill) {
-        _mm3_per_mm *= NOZZLE_CONFIG(top_solid_infill_flow_ratio);
+        flow_ratio = NOZZLE_CONFIG(top_solid_infill_flow_ratio);
     } else if (path.role() == erBottomSurface) {
-        _mm3_per_mm *= NOZZLE_CONFIG(bottom_solid_infill_flow_ratio);
+        flow_ratio = NOZZLE_CONFIG(bottom_solid_infill_flow_ratio);
     } else if (path.role() == erInternalBridgeInfill) {
-        _mm3_per_mm *= m_config.internal_bridge_flow;
+        flow_ratio = m_config.internal_bridge_flow.value;
+    } else if (path.role() == erBridgeInfill) {
+        // Patched (one flow ratio per move): the bridge flow ratio, already in the path's volume.
     } else if (path.role() == erBrim) {
-        _mm3_per_mm *= m_config.brim_flow_ratio;
+        flow_ratio = m_config.brim_flow_ratio.value;
     } else if (sloped) {
-        _mm3_per_mm *= m_config.scarf_joint_flow_ratio;
-    }
-
-    if (m_config.set_other_flow_ratios) {
-        if (plate_flow || contact_flow) {
-            // Patched (flow ratio split): already set above.
-        } else if (path.role() == erExternalPerimeter) {
-            _mm3_per_mm *= m_config.outer_wall_flow_ratio;
+        flow_ratio = m_config.scarf_joint_flow_ratio.value;
+    } else if (m_config.set_other_flow_ratios) {
+        if (path.role() == erExternalPerimeter) {
+            flow_ratio = m_config.outer_wall_flow_ratio.value;
         } else if (path.role() == erPerimeter) {
-            _mm3_per_mm *= m_config.inner_wall_flow_ratio;
+            flow_ratio = m_config.inner_wall_flow_ratio.value;
         } else if (path.role() == erOverhangPerimeter) {
-            _mm3_per_mm *= m_config.overhang_flow_ratio;
+            flow_ratio = m_config.overhang_flow_ratio.value;
         } else if (path.role() == erInternalInfill) {
-            _mm3_per_mm *= m_config.sparse_infill_flow_ratio;
+            flow_ratio = m_config.sparse_infill_flow_ratio.value;
         } else if (path.role() == erSolidInfill) {
-            _mm3_per_mm *= m_config.internal_solid_infill_flow_ratio;
+            flow_ratio = m_config.internal_solid_infill_flow_ratio.value;
         } else if (path.role() == erGapFill) {
-            _mm3_per_mm *= m_config.gap_fill_flow_ratio;
+            flow_ratio = m_config.gap_fill_flow_ratio.value;
         } else if (path.role() == erSupportMaterial) { // Should this condition also cover erSupportTransition?
-            _mm3_per_mm *= m_config.support_flow_ratio;
+            flow_ratio = m_config.support_flow_ratio.value;
         } else if (path.role() == erSupportMaterialInterface) {
-            _mm3_per_mm *= m_config.support_interface_flow_ratio;
+            flow_ratio = m_config.support_interface_flow_ratio.value;
         }
     }
+    if ((plate_flow || contact_flow) && path.role() == erBridgeInfill && m_config.bridge_flow.value > 0.)
+        _mm3_per_mm /= m_config.bridge_flow.value;
+    _mm3_per_mm *= flow_ratio;
 
     // Mixed-color sublayer: this path belongs to one sub-layer of a split layer, so scale the
     // flow down to that sub-layer's share of the nominal layer height and report the sub-height

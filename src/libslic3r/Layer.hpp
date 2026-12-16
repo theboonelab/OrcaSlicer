@@ -91,7 +91,9 @@ public:
 
     Flow    flow(FlowRole role) const;
     Flow    flow(FlowRole role, double layer_height) const;
-    Flow    bridging_flow(FlowRole role, bool thick_bridge = false) const;
+    // Patched (one flow ratio per move): apply_bridge_flow_ratio = false builds the same bridging flow with a bridge flow ratio of 1,
+    // for lines whose flow ratio is not the bridge flow ratio (overhang walls, internal bridges).
+    Flow    bridging_flow(FlowRole role, bool thick_bridge = false, bool apply_bridge_flow_ratio = true) const;
 
     void    slices_to_fill_surfaces_clipped();
     void    prepare_fill_surfaces();
