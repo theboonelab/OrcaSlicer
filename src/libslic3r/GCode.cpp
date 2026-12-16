@@ -9761,6 +9761,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
     // Orca: store loop paths in print order because inward offsets use this orientation.
     if (m_wipe.enable && FILAMENT_CONFIG(wipe)) {
         m_wipe.update_path(paths);
+        bool inward_wipe = false;
 
         // A loop's role is its first path's role. An overhanging start must
         // not hide ordinary external-wall segments elsewhere in the loop.
@@ -9809,9 +9810,19 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
                     // Only the stored geometry changes. Like the regular wipe, the path
                     // runs when travel planning retracts and is skipped on short travels.
                     m_wipe.path = std::move(inward_path);
+                    inward_wipe = true;
                 }
             }
         }
+
+        // Patched: a loop that stops short of its start (seam gap, or a scarf's clipped end) wipes over that gap first,
+        // then on along the printed loop. Wipe::wipe() swaps the path's first point for the nozzle's position and goes
+        // on from the second, so the stop point goes first, the loop's start second; without it the wipe went
+        // straight from the stop point to the loop's second point, off the line wherever the loop turns at its start.
+        // A Wipe inward path is built from the stop point by its own helper and is left as it is.
+        const Point loop_end = paths.back().last_point();
+        if (!inward_wipe && m_wipe.path.points.size() >= 2 && loop_end != m_wipe.path.first_point())
+            m_wipe.path.points.insert(m_wipe.path.points.begin(), loop_end);
     }
 
     // Orca: make the configured inward move before leaving the loop.
