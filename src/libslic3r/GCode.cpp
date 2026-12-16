@@ -8926,6 +8926,23 @@ std::string GCode::calib_object_parse(const std::string &spec, const PrintConfig
             out.tail = v;
             continue;
         }
+        if (key == "retract_on_leave") {
+            if (texts.size() != 1 || (texts.front() != "0" && texts.front() != "1"))
+                return fail("not 0 or 1");
+            out.retract_on_leave = texts.front() == "1";
+            continue;
+        }
+        if (key == "seam_outer" || key == "seam_inner") {
+            // Seam point as u,v: fractions of the loop's bounding box (0,0 = min x, min y; 1,1 = max x, max y).
+            const std::vector<std::string> uv = texts.size() == 1 ? calib_split(texts.front(), ',') : std::vector<std::string>();
+            double u = 0., v = 0.;
+            if (uv.size() != 2 || !calib_number(uv[0], u) || !calib_number(uv[1], v))
+                return fail("not two numbers u,v");
+            if (u < 0. || u > 1. || v < 0. || v > 1.)
+                return fail("u and v not 0 to 1");
+            (key == "seam_outer" ? out.seam_outer : out.seam_inner) = Vec2d(u, v);
+            continue;
+        }
         if (key == "base" || key == "band" || key == "filament") {
             double v = 0.;
             if (texts.size() != 1 || !calib_number(texts.front(), v))
@@ -8986,6 +9003,9 @@ void GCode::calib_objects_init(const Print &print)
     m_calib_baseline_writer.clear();
     m_calib_seam_gap.reset();
     m_calib_tail = 0.;
+    m_calib_seam_outer.reset();
+    m_calib_seam_inner.reset();
+    m_calib_retract_on_leave = false;
     for (const PrintObject *object : print.objects()) {
         const std::string &text = object->config().calib_object_overrides.value;
         if (calib_trim(text).empty())
@@ -9011,6 +9031,12 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
 {
     if (!m_calib_objects_active)
         return {};
+    // The instance printed before on this layer asked to leave retracted with its own values (retract_on_leave=1):
+    // retract and wipe now, while its values are still in force.
+    std::string leave;
+    if (m_calib_retract_on_leave && layer != nullptr && std::abs(layer->print_z - m_calib_leave_z) < EPSILON)
+        leave = this->retract();
+    m_calib_retract_on_leave = false;
     // Every instance starts from the print's own values. Not at instance end: a swap-out retract reads the values of
     // the last instance its filament printed.
     for (const auto &[key, value] : m_calib_baseline)
@@ -9019,16 +9045,23 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
         m_writer.config.option(key)->set(value.get());
     m_calib_seam_gap.reset();
     m_calib_tail = 0.;
+    m_calib_seam_outer.reset();
+    m_calib_seam_inner.reset();
 
     auto it = m_calib_specs.find(&object);
     if (it == m_calib_specs.end() || layer == nullptr)
-        return {};
+        return leave;
     const CalibObjectSpec &spec = *it->second;
     if (spec.filament >= 0 && spec.filament != int(filament_id))
-        return {};
+        return leave;
+    m_calib_retract_on_leave = spec.retract_on_leave;
+    m_calib_leave_z          = layer->print_z;
     const double z      = layer->print_z - object.slicing_parameters().object_print_z_min;
-    if (z > spec.base + EPSILON)
-        m_calib_tail = spec.tail;
+    if (z > spec.base + EPSILON) {
+        m_calib_tail       = spec.tail;
+        m_calib_seam_outer = spec.seam_outer;
+        m_calib_seam_inner = spec.seam_inner;
+    }
     const size_t column = get_filament_config_index(int(filament_id));
     std::string  applied;
     for (const CalibObjectSpec::Entry &entry : spec.entries) {
@@ -9047,10 +9080,10 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
         applied += " " + entry.key + "=" + entry.text[size_t(idx)];
     }
     if (applied.empty())
-        return {};
+        return leave;
     char zbuf[32];
     snprintf(zbuf, sizeof(zbuf), "%.3f", z);
-    return "; calib_object_overrides: " + object.model_object()->name + " z=" + zbuf + applied + "\n";
+    return leave + "; calib_object_overrides: " + object.model_object()->name + " z=" + zbuf + applied + "\n";
 }
 
 void GCode::apply_print_config(const PrintConfig &print_config)
@@ -9474,6 +9507,15 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
     if (!m_config.spiral_mode && description == "perimeter") {
         assert(m_layer != nullptr);
         m_seam_placer.place_seam(m_layer, loop, last_pos, seam_overhang);
+        // Patched: seam & retraction calibration (seam_outer / seam_inner): the loop starts at its point nearest to
+        // a fixed point of its bounding box instead.
+        const std::optional<Vec2d> &calib_seam = loop.role() == erExternalPerimeter ? m_calib_seam_outer : m_calib_seam_inner;
+        if (calib_seam && !is_hole && (loop.role() == erExternalPerimeter || loop.role() == erPerimeter)) {
+            const BoundingBox bb = get_extents(loop.polygon());
+            loop.split_at(Point(coord_t(bb.min.x() + calib_seam->x() * double(bb.max.x() - bb.min.x())),
+                                coord_t(bb.min.y() + calib_seam->y() * double(bb.max.y() - bb.min.y()))),
+                          false);
+        }
     } else
         loop.split_at(last_pos, false);
 

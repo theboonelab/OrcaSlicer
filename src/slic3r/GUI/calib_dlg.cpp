@@ -1295,16 +1295,25 @@ const wxString seamcal_legend[4] = {
     "around, then goes on for 5 mm along the inside and retracts there, away from the restart.\n"
     "Read the seam line of the middle post of each tower.",
     "Up the height: Seam gap, one band per value (% of the nozzle diameter, or mm).\n"
-    "Read it from behind. Cylinders 1-6 in one row, left to right seen from behind:\n"
-    "  1  Scarf joint seam none, Wipe on loops off\n"
-    "  2  scarf none, wipe on loops on\n"
-    "  3  scarf as the preset (or All), wipe on loops off\n"
-    "  4  scarf as the preset (or All), wipe on loops on\n"
-    "  5  as the preset, Walls printing order Inner/Outer\n"
-    "  6  as the preset, Walls printing order Outer/Inner\n"
-    "Travel distance threshold is 10 mm here, so no cylinder retracts between its own walls: the seam shows the\n"
-    "loop closing. Cylinder 5 still retracts after its outer wall and 6 restarts on it: that is what those wall\n"
-    "orders do. Read the seam gap on cylinders 1-2; on the scarf cylinders 3-6 a band barely moves the loop end.",
+    "Read it from behind. Each tower is one post with 2 walls and a flat back face 15 mm wide. The inner wall\n"
+    "restarts and stops at the back face's right corner (seen from behind), the outer wall in the middle of the\n"
+    "back face; each retracts where it stops (Travel distance threshold is 1 mm here).\n"
+    "Back row, no scarf, left to right seen from behind (wipe = Wipe while retracting):\n"
+    "  1  Inner/Outer, wipe off\n"
+    "  2  Inner/Outer, wipe on\n"
+    "  3  Inner/Outer, wipe on + Wipe inward\n"
+    "  4  Outer/Inner, wipe off\n"
+    "  5  Outer/Inner, wipe on\n"
+    "  6  Outer/Inner, wipe on + Wipe inward\n"
+    "Front row, scarf, Inner/Outer, left to right seen from behind:\n"
+    "  7  scarf length 5 mm, start height 0, wipe off\n"
+    "  8  length 10 mm\n"
+    "  9  length 20 mm\n"
+    "  10  start height 25%\n"
+    "  11  start height 50%\n"
+    "  12  wipe on\n"
+    "  13  wipe on + Wipe inward\n"
+    "Towers 8-13 change only that from tower 7.",
     "Up the height: Extra length on restart (Toolchange), one band per value. Seen from behind: right\n"
     "cylinder = filament 1, left = filament 2; each has its values on the back face of a fin on its outer side\n"
     "and its filament number on the fin's front face.\n"
@@ -1420,7 +1429,7 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
                                                seamcal_fmt(std::round(1.6 * d)));
             break;
         }
-        case 3: m_tiBands->GetTextCtrl()->SetValue("0%, 5%, 10%, 15%, 20%, 30%"); break;
+        case 3: m_tiBands->GetTextCtrl()->SetValue("0%, 10%, 15%, 25%, 50%, 75%, 100%, 125%"); break;
         default:
             m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(cur(0, "retract_restart_extra_toolchange"), 0.04));
             m_tiBands2->GetTextCtrl()->SetValue(two ? seamcal_steps(cur(1, "retract_restart_extra_toolchange"), 0.04) : wxString());

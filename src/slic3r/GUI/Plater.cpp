@@ -18155,6 +18155,31 @@ indexed_triangle_set seamcal_triangle_post(double side, double h)
     its.indices = {{0, 4, 2}, {1, 3, 5}, {0, 2, 3}, {0, 3, 1}, {2, 4, 5}, {2, 5, 3}, {4, 0, 1}, {4, 1, 5}};
     return its;
 }
+
+// Upright D-shaped prism: flat back face `width` wide along y = 0 (looking toward +Y), the front a half-ellipse `depth`
+// deep (semi-axes width / 2 and depth), x centred on 0, z 0 to h. Both back corners are 90 degrees.
+indexed_triangle_set seamcal_d_post(double width, double depth, double h)
+{
+    const int            n = 64; // segments on the half-ellipse
+    indexed_triangle_set its;
+    for (int i = 0; i <= n; ++i) { // counter-clockwise seen from above, from the -X back corner; bottom then top
+        const double a = PI + PI * i / n;
+        const float  x = float(width / 2. * std::cos(a)), y = i == 0 || i == n ? 0.f : float(depth * std::sin(a));
+        its.vertices.emplace_back(x, y, 0.f);
+        its.vertices.emplace_back(x, y, float(h));
+    }
+    const int m = n + 1;
+    for (int i = 1; i + 1 < m; ++i) { // convex: fans from the -X back corner
+        its.indices.emplace_back(0, 2 * (i + 1), 2 * i);
+        its.indices.emplace_back(1, 2 * i + 1, 2 * (i + 1) + 1);
+    }
+    for (int i = 0; i < m; ++i) {
+        const int j = (i + 1) % m;
+        its.indices.emplace_back(2 * i, 2 * j, 2 * j + 1);
+        its.indices.emplace_back(2 * i, 2 * j + 1, 2 * i + 1);
+    }
+    return its;
+}
 } // namespace
 
 std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
@@ -18180,7 +18205,9 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
     };
     // Prints 1-2: two rows of three towers 72 mm long, butted, and a ruler (row end + 2 mm gap + slab + 1 mm) beside them.
     const double tower_w = 72., tower_d = 12.;
-    const double row_w   = (req.print == 3 ? 6. * 30. : 3. * tower_w) + 2. + ruler_width(req.bands) + 1.;
+    // Print 3: two rows of towers at 24 mm pitch, the longer (front) row 7 towers; both rows end at the same +X end.
+    const double p3_pitch = 24.;
+    const double row_w   = (req.print == 3 ? 7. * p3_pitch : 3. * tower_w) + 2. + ruler_width(req.bands) + 1.;
     // Print 4: each fin stands on the outer side of its cylinder (x 113 and 143), as wide as its values (below).
     auto fin_width = [&text](const std::vector<std::string> &values) {
         double tw = 0.;
@@ -18362,29 +18389,72 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
                 tie(128. + dx, cy + 11., y_front - tower_d / 2.);
         }
     } else if (req.print == 3) {
-        // Six cylinders D20 mm in one row at 30 mm pitch, 1 at the +X end, 3 walls, hollow, each on a base tile
-        // 30 x 32 mm (tiles touch) with its number cut through behind it. Spec: the seam gap bands and a minimum
-        // travel of 10 mm, so no hop between two walls of one cylinder retracts.
+        // Two rows of towers, read from behind: no scarf in the back row (towers 1-6), scarf in the front row (towers
+        // 7-13), 1 and 7 at the +X end (left seen from behind), both rows ending at the same +X end, 46 mm clear
+        // between the rows. Tower: a D-shaped post (flat back face 15 mm wide, front a half-ellipse 10 mm deep), 2
+        // walls, hollow, printed counter-clockwise seen from above, on a base tile 24 x 24 mm (tiles touch) with its
+        // number cut through behind the post. Reserved keys seam_inner / seam_outer put the inner wall's seam at the
+        // back face's -X corner (right seen from behind) and the outer wall's in the middle of the back face; minimum
+        // travel 1 mm, so each wall retracts where it stops (the hop between the two seams is about 7.5 mm);
+        // retract_on_leave: the last wall's retraction and wipe use this tower's values, not the next tower's.
+        // Back row: Walls printing order Inner/Outer (1-3) or Outer/Inner (4-6) x Wipe while retracting off / on /
+        // on + Wipe inward. Front row: scarf (the preset's type, or All; never conditional: the corners would turn it
+        // off), Inner/Outer; 7 = scarf length 5 mm, start height 0, wipe off; 8-13 change one thing from 7: length 10,
+        // length 20, start height 25 %, start height 50 %, wipe on, wipe + Wipe inward.
         const auto scarf_preset = print_config.option<ConfigOptionEnum<SeamScarfType>>("seam_slope_type");
         const SeamScarfType scarf = scarf_preset && scarf_preset->value != SeamScarfType::None ? scarf_preset->value : SeamScarfType::All;
-        static const char *what[6] = {"scarf0_inward0", "scarf0_inward1", "scarf1_inward0", "scarf1_inward1", "order_inner_outer",
-                                      "order_outer_inner"};
-        const double x0 = (x_min + x_max - row_w) / 2., cy = 120.;
-        for (int t = 0; t < 6; ++t) {
-            const double cx = x0 + 30. * (5 - t) + 15.;
-            indexed_triangle_set its = seamcal_moved(its_make_cylinder(10., height, 2. * PI / 128.), cx, cy, 0.);
-            its_merge(its, seamcal_moved(its_make_cube(30., 32., base), cx - 15., cy - 11., 0.));
-            ModelObject *obj = add("seamcal3_" + std::to_string(t + 1) + "_" + what[t], its, extruder, 3);
-            test_object(obj, "seam_gap=" + bands + ";retraction_minimum_travel=10");
-            if (t < 4) {
-                obj->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(t >= 2 ? scarf : SeamScarfType::None));
-                obj->config.set_key_value("wipe_on_loops", new ConfigOptionBool(t % 2 == 1));
-            } else
-                obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(t == 4 ? WallSequence::InnerOuter :
-                                                                                                         WallSequence::OuterInner));
-            cut(obj, seamcal_flat_text(std::to_string(t + 1), cx, cy + 15.5, base + 0.4, number_dims));
+        struct Tower
+        {
+            const char *name;
+            bool        scarf;
+            WallSequence order;
+            int         wipe; // 0 off, 1 Wipe while retracting, 2 + Wipe inward
+            double      length, start;  // scarf length (mm), start height (% of the layer)
+        };
+        static const Tower towers[13] = {
+            {"io_wipe0", false, WallSequence::InnerOuter, 0, 0., 0.},
+            {"io_wipe1", false, WallSequence::InnerOuter, 1, 0., 0.},
+            {"io_wipe1_inward", false, WallSequence::InnerOuter, 2, 0., 0.},
+            {"oi_wipe0", false, WallSequence::OuterInner, 0, 0., 0.},
+            {"oi_wipe1", false, WallSequence::OuterInner, 1, 0., 0.},
+            {"oi_wipe1_inward", false, WallSequence::OuterInner, 2, 0., 0.},
+            {"scarf5_start0", true, WallSequence::InnerOuter, 0, 5., 0.},
+            {"scarf10", true, WallSequence::InnerOuter, 0, 10., 0.},
+            {"scarf20", true, WallSequence::InnerOuter, 0, 20., 0.},
+            {"start25", true, WallSequence::InnerOuter, 0, 5., 25.},
+            {"start50", true, WallSequence::InnerOuter, 0, 5., 50.},
+            {"scarf_wipe1", true, WallSequence::InnerOuter, 1, 5., 0.},
+            {"scarf_wipe1_inward", true, WallSequence::InnerOuter, 2, 5., 0.},
+        };
+        const double x0 = (x_min + x_max - row_w) / 2., x_end = x0 + 7. * p3_pitch;
+        const double yc_back = 184., yc_front = 114.; // tile centres; each post's back face 1 mm behind its tile centre
+        for (int t = 0; t < 13; ++t) {
+            const Tower &tw  = towers[t];
+            const int    k   = t < 6 ? t : t - 6;
+            const double yc  = t < 6 ? yc_back : yc_front, yb = yc - 1.;
+            const double cx  = x_end - p3_pitch * (k + 0.5);
+            indexed_triangle_set its = seamcal_moved(seamcal_d_post(15., 10., height), cx, yb, 0.);
+            its_merge(its, seamcal_moved(its_make_cube(p3_pitch, 24., base), cx - p3_pitch / 2., yc - 12., 0.));
+            ModelObject *obj = add("seamcal3_" + std::to_string(t + 1) + "_" + tw.name, its, extruder, 2);
+            test_object(obj, "seam_gap=" + bands + ";retraction_minimum_travel=1;wipe=" + std::to_string(tw.wipe > 0 ? 1 : 0) +
+                                 ";seam_inner=0,1;seam_outer=0.5,1;retract_on_leave=1");
+            obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(tw.order));
+            obj->config.set_key_value("wall_direction", new ConfigOptionEnum<WallDirection>(WallDirection::CounterClockwise));
+            obj->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
+            obj->config.set_key_value("wipe_inward", new ConfigOptionBool(tw.wipe == 2));
+            obj->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(tw.scarf ? scarf : SeamScarfType::None));
+            if (tw.scarf) {
+                obj->config.set_key_value("seam_slope_conditional", new ConfigOptionBool(false));
+                obj->config.set_key_value("seam_slope_entire_loop", new ConfigOptionBool(false));
+                obj->config.set_key_value("seam_slope_min_length", new ConfigOptionFloat(tw.length));
+                obj->config.set_key_value("seam_slope_start_height", new ConfigOptionFloatOrPercent(tw.start, true));
+            }
+            cut(obj, seamcal_flat_text(std::to_string(t + 1), cx, yb + 6.5, base + 0.4, number_dims));
         }
-        ruler("seamcal_ruler", x0 + 6. * 30., cy + 10., cy - 11., cy + 21.);
+        ruler("seamcal_ruler", x_end, yc_back - 1., yc_back - 12., yc_back + 12.);
+        ruler("seamcal_ruler_2", x_end, yc_front - 1., yc_front - 12., yc_front + 12.);
+        for (int k : {1, 3, 5})
+            tie(x_end - p3_pitch * k, yc_front + 12., yc_back - 12.);
     } else {
         // Two cylinders D16 mm, 2 walls, outer wall first, 30 mm apart: filament 1 left, filament 2 right. Each carries
         // its band values on a fin sticking out to the side away from the other cylinder, values on the fin's back face

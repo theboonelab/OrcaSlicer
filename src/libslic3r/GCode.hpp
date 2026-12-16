@@ -347,6 +347,12 @@ public:
         int                filament = -1; // 0-based; -1 = whichever filament prints the object
         int                order_x  = 0;  // islands in order of x: +1 ascending, -1 descending, 0 chained from the nozzle
         double             tail     = 0.; // mm the line goes on inside each outer loop above the base (0 = none)
+        // Seam point above the base as a fraction of the loop's bounding box (0,0 = min x, min y): outer loops,
+        // inner loops (holes excepted); the loop starts at its point nearest to it.
+        std::optional<Vec2d> seam_outer, seam_inner;
+        // On leaving the object for another object on the same layer, retract (and wipe) with this object's values
+        // before the next object's values replace them; without it the departure uses the next object's values.
+        bool               retract_on_leave = false;
         std::vector<Entry> entries;
         // Index into Entry::values for a height above the object's bottom; -1 = keep the print's value.
         int value_index(const Entry &entry, double z) const;
@@ -776,6 +782,9 @@ protected:
     std::vector<std::pair<std::string, std::shared_ptr<ConfigOption>>> m_calib_baseline_writer; // m_writer.config
     std::shared_ptr<ConfigOption>                                m_calib_seam_gap;  // seam_gap for the current instance
     double                                                       m_calib_tail = 0.; // tail (mm) for the current instance
+    std::optional<Vec2d>                                         m_calib_seam_outer, m_calib_seam_inner; // current instance
+    bool                                                         m_calib_retract_on_leave = false; // instance printed last
+    double                                                       m_calib_leave_z = 0.;             // its print_z
     void        calib_objects_init(const Print &print);
     std::string calib_object_apply(const PrintObject &object, const Layer *layer, unsigned int filament_id);
     // scaled G-code resolution
