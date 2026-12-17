@@ -358,6 +358,12 @@ public:
         std::vector<double>      swap_dwell;
         std::vector<std::string> swap_dwell_text;
         double                   swap_prime = 10.;
+        // Wait halfway along the travel into the next island of an instance: seconds per island gap in visiting order
+        // (gap k = island k to island k + 1, 0-based; beyond the list or 0 = no wait), on the layers above the base
+        // whose index i (0 = first layer above the base) has i % dwell_every == dwell_every / 2. See travel_to().
+        std::vector<double>      dwell;
+        std::vector<std::string> dwell_text;
+        int                      dwell_every = 1;
         std::vector<Entry> entries;
         // Index into Entry::values for a height above the object's bottom; -1 = keep the print's value.
         int value_index(const Entry &entry, double z) const;
@@ -802,6 +808,17 @@ protected:
         double       prime = 10.;
     };
     std::optional<CalibSwap>                                     m_calib_swap;
+    // dwell: the spec of the instance being printed when this layer is one of its wait layers (else nullptr), and the
+    // wait the next travel makes halfway (set per island, consumed by travel_to).
+    struct CalibWait
+    {
+        double      dwell = 0.;
+        std::string dwell_text;
+        std::string object;
+    };
+    const CalibObjectSpec                                       *m_calib_dwell_spec = nullptr;
+    std::string                                                  m_calib_dwell_object;
+    std::optional<CalibWait>                                     m_calib_wait;
     void        calib_objects_init(const Print &print);
     std::string calib_object_apply(const PrintObject &object, const Layer *layer, unsigned int filament_id);
     std::string calib_swap_block();

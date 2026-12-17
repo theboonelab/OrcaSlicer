@@ -8346,7 +8346,16 @@ LayerResult GCode::process_layer(
                             island_order.emplace_back(i);
                     }
                 }
+                size_t island_pos = 0; // Patched: the island's place in the visiting order (calibration dwell)
                 for (size_t island_idx : island_order) {
+                    // Patched: seam & retraction calibration (dwell): on a wait layer of this instance, the travel into
+                    // each island after the first waits halfway for its gap's value (travel_to).
+                    m_calib_wait.reset();
+                    if (m_calib_dwell_spec != nullptr && island_pos > 0 && island_pos <= m_calib_dwell_spec->dwell.size() &&
+                        m_calib_dwell_spec->dwell[island_pos - 1] > 0.)
+                        m_calib_wait = CalibWait{m_calib_dwell_spec->dwell[island_pos - 1],
+                                                 m_calib_dwell_spec->dwell_text[island_pos - 1], m_calib_dwell_object};
+                    ++island_pos;
                     ObjectByExtruder::Island &island = islands[island_idx];
                     const auto& by_region_specific = is_anything_overridden ? island.by_region_per_copy(by_region_per_copy_cache, static_cast<unsigned int>(instance_to_print.instance_id), extruder_id, print_wipe_extrusions != 0) : island.by_region;
                     // When starting a new object, use the external motion planner for the first travel move.
@@ -8387,6 +8396,7 @@ LayerResult GCode::process_layer(
                     // ironing
                     gcode += this->extrude_infill(print,by_region_specific, true);
                     m_support_contact_infill_first = false;
+                    m_calib_wait.reset(); // Patched: a wait no travel took never reaches another island or object
                 }
 
                 if (this->config().gcode_label_objects) {
@@ -8972,6 +8982,30 @@ std::string GCode::calib_object_parse(const std::string &spec, const PrintConfig
             out.swap_prime = v;
             continue;
         }
+        if (key == "dwell") {
+            // Seconds the nozzle waits halfway along the travel into each island after the first (travel_to).
+            if (texts.size() > 15)
+                return fail("more than 15 values");
+            for (const std::string &t : texts) {
+                double v = 0.;
+                if (!calib_number(t, v))
+                    return fail("can't read '" + t + "' as seconds");
+                if (v < 0.)
+                    return fail("below 0");
+                out.dwell.push_back(v);
+            }
+            out.dwell_text = texts;
+            continue;
+        }
+        if (key == "dwell_every") {
+            double v = 0.;
+            if (texts.size() != 1 || !calib_number(texts.front(), v))
+                return fail("not one number");
+            if (v != std::floor(v) || v < 1.)
+                return fail("not a whole number of 1 or more");
+            out.dwell_every = int(std::min(v, 1e9)); // larger: no object has that many layers
+            continue;
+        }
         if (key == "seam_outer" || key == "seam_inner") {
             // Seam point as u,v: fractions of the loop's bounding box (0,0 = min x, min y; 1,1 = max x, max y).
             const std::vector<std::string> uv = texts.size() == 1 ? calib_split(texts.front(), ',') : std::vector<std::string>();
@@ -9047,6 +9081,8 @@ void GCode::calib_objects_init(const Print &print)
     m_calib_seam_inner.reset();
     m_calib_retract_on_leave = false;
     m_calib_swap.reset();
+    m_calib_dwell_spec = nullptr;
+    m_calib_wait.reset();
     for (const PrintObject *object : print.objects()) {
         const std::string &text = object->config().calib_object_overrides.value;
         if (calib_trim(text).empty())
@@ -9089,6 +9125,8 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
     m_calib_seam_outer.reset();
     m_calib_seam_inner.reset();
     m_calib_swap.reset();
+    m_calib_dwell_spec = nullptr;
+    m_calib_wait.reset();
 
     auto it = m_calib_specs.find(&object);
     if (it == m_calib_specs.end() || layer == nullptr)
@@ -9098,7 +9136,8 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
         return leave;
     m_calib_retract_on_leave = spec.retract_on_leave;
     m_calib_leave_z          = layer->print_z;
-    const double z      = layer->print_z - object.slicing_parameters().object_print_z_min;
+    const double z_min  = object.slicing_parameters().object_print_z_min;
+    const double z      = layer->print_z - z_min;
     if (z > spec.base + EPSILON) {
         m_calib_tail       = spec.tail;
         m_calib_seam_outer = spec.seam_outer;
@@ -9107,6 +9146,17 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
             const size_t i = size_t(std::max(0, spec.value_index(spec.swap_dwell.size(), z)));
             m_calib_swap   = CalibSwap{filament_id, object.model_object()->name, spec.swap_dwell[i], spec.swap_dwell_text[i],
                                        spec.swap_prime};
+        }
+        if (!spec.dwell.empty()) {
+            // Layer index above the base: the object's layers above the base that lie below this one.
+            int i = 0;
+            for (const Layer *l : object.layers())
+                if (l->print_z < layer->print_z - EPSILON && l->print_z - z_min > spec.base + EPSILON)
+                    ++i;
+            if (i % spec.dwell_every == spec.dwell_every / 2) {
+                m_calib_dwell_spec   = &spec;
+                m_calib_dwell_object = object.model_object()->name;
+            }
         }
     }
     const size_t column = get_filament_config_index(int(filament_id));
@@ -9133,6 +9183,36 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
     return leave + "; calib_object_overrides: " + object.model_object()->name + " z=" + zbuf + applied + "\n";
 }
 
+// Patched: seam & retraction calibration (swap_dwell, dwell). A wait of `seconds` with the nozzle at height z: in pieces
+// of up to 5 s, each after a 0.02 mm Z step up and back (the head ends at z). Orca's time estimate books a G4's time on
+// the first move after its last synchronisation (the start of the layer), and the pre-heat can only go between moves:
+// one G4 made the parked nozzle's window look spent at its first move (no pre-cool, no pre-heat), and would put the
+// pre-heat before the whole dwell. "G4 S0" books the layer's moves first; each piece's time then lands on its own Z
+// step. Empty for no wait.
+static std::string calib_dwell_gcode(double seconds, double z)
+{
+    std::string gcode;
+    if (seconds <= 0.)
+        return gcode;
+    char buf[64];
+    gcode += "G4 S0 ; book the moves so far before the dwell (time estimate)\n";
+    constexpr double piece = 5.;
+    double           left  = seconds;
+    while (left > 1e-6) {
+        const double s = std::min(piece, left);
+        left -= s;
+        snprintf(buf, sizeof(buf), "G1 Z%.3f F600\nG1 Z%.3f F600\n", z + 0.02, z);
+        gcode += buf;
+        const long ms = std::lround(s * 1000.);
+        if (ms % 1000 == 0)
+            snprintf(buf, sizeof(buf), "G4 S%ld\n", ms / 1000);
+        else
+            snprintf(buf, sizeof(buf), "G4 P%ld\n", ms);
+        gcode += buf;
+    }
+    return gcode;
+}
+
 // Patched: seam & retraction calibration (swap_dwell). At a swap-out after an instance printed above its base with
 // swap_dwell, right after the toolchange retract and before the Change Filament G-code: the outgoing nozzle goes to the
 // chute, waits, restores the toolchange retract and primes, wipes and retracts by the toolchange length again, still at
@@ -9155,28 +9235,7 @@ std::string GCode::calib_swap_block()
     snprintf(buf, sizeof(buf), "G1 Z%.3f F1200\n", z);
     gcode += buf;
     gcode += "G150.3\nM400\n";
-    // The dwell, in pieces of up to 5 s, each after a 0.02 mm Z step up and back. Orca's time estimate books a G4's
-    // time on the first move after its last synchronisation (the start of the layer), and the pre-heat can only go
-    // between moves: one G4 made the parked nozzle's window look spent at its first move (no pre-cool, no pre-heat),
-    // and would put the pre-heat before the whole dwell. "G4 S0" books the layer's moves first; each piece's time
-    // then lands on its own Z step.
-    if (swap.dwell > 0.) {
-        gcode += "G4 S0 ; book the moves so far before the dwell (time estimate)\n";
-        constexpr double piece   = 5.;
-        double           left    = swap.dwell;
-        while (left > 1e-6) {
-            const double s = std::min(piece, left);
-            left -= s;
-            snprintf(buf, sizeof(buf), "G1 Z%.3f F600\nG1 Z%.3f F600\n", z + 0.02, z);
-            gcode += buf;
-            const long ms = std::lround(s * 1000.);
-            if (ms % 1000 == 0)
-                snprintf(buf, sizeof(buf), "G4 S%ld\n", ms / 1000);
-            else
-                snprintf(buf, sizeof(buf), "G4 P%ld\n", ms);
-            gcode += buf;
-        }
-    }
+    gcode += calib_dwell_gcode(swap.dwell, z);
     snprintf(buf, sizeof(buf), "G1 E%.3f F300\n", tc + swap.prime);
     gcode += buf;
     gcode += "M400\nG150.2\nG150.1 F8000\nM400\n";
@@ -11773,6 +11832,53 @@ std::string GCode::travel_to(const Point& point, ExtrusionRole role, std::string
 
     // if needed, write the gcode_label_objects_end then gcode_label_objects_start
     m_writer.add_object_change_labels(gcode);
+
+    // Patched: seam & retraction calibration (dwell). The travel into the next island of a calibration object, set up
+    // by the island loop: after the departure's retraction (if any), the nozzle travels the first half of the path,
+    // lifting there as Orca's first travel leg does, waits at the midpoint at that height, then the rest of the path
+    // goes below as any travel (lowering at its end).
+    if (m_calib_wait) {
+        const CalibWait calib_wait = *m_calib_wait;
+        m_calib_wait.reset();
+        if (travel.size() >= 2 && travel.length() > SCALED_EPSILON) {
+            const double half = 0.5 * travel.length();
+            Polyline     head;
+            head.append(travel.points.front());
+            double acc = 0.;
+            size_t j   = 1; // the midpoint lies on the segment from point j - 1 to point j
+            for (; j + 1 < travel.size(); ++j) {
+                const double len = (travel.points[j] - travel.points[j - 1]).cast<double>().norm();
+                if (acc + len >= half)
+                    break;
+                acc += len;
+                head.append(travel.points[j]);
+            }
+            const Vec2d  a   = travel.points[j - 1].cast<double>(), b = travel.points[j].cast<double>();
+            const double seg = (b - a).norm();
+            const Vec2d  m   = seg > 0. ? Vec2d(a + (b - a) * std::min(1., (half - acc) / seg)) : a;
+            const Point  mid(coord_t(std::round(m.x())), coord_t(std::round(m.y())));
+            head.append(mid);
+            Polyline rest;
+            rest.append(mid);
+            rest.points.insert(rest.points.end(), travel.points.begin() + j, travel.points.end());
+            // No zero-length legs (a midpoint on a corner, repeated points): a lift pending on one would be dropped.
+            for (Polyline *pl : {&head, &rest})
+                pl->points.erase(std::unique(pl->points.begin(), pl->points.end()), pl->points.end());
+            const double target_z = z == DBL_MAX ? m_nominal_z : z;
+            for (size_t i = 1; i < head.size(); ++i) {
+                const Vec2d dest2d = this->point_to_gcode(head.points[i]);
+                if (i == 1) {
+                    gcode += m_writer.travel_to_xyz(Vec3d(dest2d.x(), dest2d.y(), target_z), comment, m_need_change_layer_lift_z);
+                    m_need_change_layer_lift_z = false;
+                } else
+                    gcode += m_writer.travel_to_xy(dest2d, comment);
+            }
+            this->set_last_pos(mid);
+            gcode += "; calib wait " + calib_wait.dwell_text + " s (" + calib_wait.object + ")\n";
+            gcode += calib_dwell_gcode(calib_wait.dwell, m_writer.get_position().z());
+            travel = std::move(rest);
+        }
+    }
 
     // use G1 because we rely on paths being straight (G0 may make round paths)
     if (travel.size() >= 2) {

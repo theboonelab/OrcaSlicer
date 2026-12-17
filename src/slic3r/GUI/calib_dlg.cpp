@@ -1273,7 +1273,7 @@ std::vector<std::string> seamcal_parse(const wxString& text, bool allow_percent,
     return out;
 }
 
-const wxString seamcal_legend[4] = {
+const wxString seamcal_legend[5] = {
     "Up the height: Retraction length, one band per value, lowest band at the bottom.\n"
     "Read it from behind (seams and values face the back). Towers 1-3 back row, 4-6 front row, left to right\n"
     "seen from behind; each number is cut through its tower's base:\n"
@@ -1330,7 +1330,15 @@ const wxString seamcal_legend[4] = {
     "Toolchange retraction length and the Extra length on restart (Toolchange) bias stay the same for the whole\n"
     "print (one value per filament).\n"
     "The parked nozzle drops to the Idle temperature of its filament preset (shown above; set it in the Filament\n"
-    "tab, Basic information). Needs two filaments in the project."};
+    "tab, Basic information). Needs two filaments in the project.",
+    "Up the height: Retraction length, one band per value (5 mm each), lowest band at the bottom; ruler beside the row.\n"
+    "Read it from behind. Posts left to right seen from behind: post 1 (no wait: it follows the layer change), then\n"
+    "posts 2-8 with the waits typed; each wait is cut through the base in front of its post.\n"
+    "The nozzle waits on every 5th layer only (at 0.2 mm layers the 3rd, 8th, 13th, 18th and 23rd layer of each band,\n"
+    "i.e. every 1 mm from 0.6 mm into the band): before each post it hovers, lifted, halfway from the post before, at\n"
+    "print temperature.\n"
+    "A blob or a gap at a post's back seam on those layers = the retraction didn't hold the ooze for the wait before\n"
+    "that post. For each post, the lowest band whose wait layers show neither = the retraction that wait needs."};
 } // namespace
 
 SeamRetraction_Test_Dlg::SeamRetraction_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
@@ -1358,7 +1366,7 @@ SeamRetraction_Test_Dlg::SeamRetraction_Test_Dlg(wxWindow* parent, wxWindowID id
 
     // Orca's ComboBox, not wxChoice: a closed wxChoice shows no text in the dark theme.
     m_print = new ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition, ti_size, 0, nullptr, wxCB_READONLY);
-    for (const char* p : {"1  Stringing", "2  Restart", "3  Seam closure", "4  Nozzle swap"})
+    for (const char* p : {"1  Stringing", "2  Restart", "3  Seam closure", "4  Nozzle swap", "5  Retraction x wait"})
         m_print->Append(p);
     m_print->SetSelection(0);
     row(new wxStaticText(this, wxID_ANY, _L("Print"), wxDefaultPosition, st_size), m_print);
@@ -1421,6 +1429,10 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
     case 3:
         m_bands_text->SetLabel(_L("Seam gap, bottom to top (% or mm)"));
         break;
+    case 5:
+        m_bands_text->SetLabel(_L("Retraction length, bottom to top (mm)"));
+        m_bands2_text->SetLabel(_L("Wait before posts 2-8 (s)"));
+        break;
     default:
         m_bands_text->SetLabel(_L("Swap dwell, bottom to top (s)"));
         m_bands2_text->SetLabel(_L("Extra length on restart (Toolchange) bias: filament 1, filament 2 (mm)"));
@@ -1445,6 +1457,13 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
             break;
         }
         case 3: m_tiBands->GetTextCtrl()->SetValue("0%, 10%, 15%, 25%, 50%, 75%, 100%, 125%"); break;
+        case 5: {
+            // Six values from the current one less a step (at least 0.2 mm), a step 0.4 mm (current <= 1.2) or 0.5 mm.
+            const double c = cur(slot, "retraction_length"), step = c <= 1.2 + 1e-9 ? 0.4 : 0.5;
+            m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(std::max(0.2, c - step) + 3. * step, step));
+            m_tiBands2->GetTextCtrl()->SetValue("5, 10, 15, 20, 30, 45, 60");
+            break;
+        }
         default:
             m_tiBands->GetTextCtrl()->SetValue("0, 30, 60, 120, 240");
             m_tiBands2->GetTextCtrl()->SetValue("-0.25, -0.25");
@@ -1453,8 +1472,8 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
             break;
         }
     }
-    m_bands2_text->Show(print == 4);
-    m_tiBands2->Show(print == 4);
+    m_bands2_text->Show(print == 4 || print == 5);
+    m_tiBands2->Show(print == 4 || print == 5);
     m_extra_text->Show(print == 2 || print == 4);
     m_tiExtra->Show(print == 2 || print == 4);
     m_idle_text->Show(print == 4);
@@ -1509,6 +1528,21 @@ void SeamRetraction_Test_Dlg::on_start(wxCommandEvent& event)
             // TRN %d is the filament slot number (1 or 2).
             fail(wxString::Format(_L("Set Idle temperature (Filament tab \u2192 Basic information) in the filament preset of filament %d first."),
                                   idle1 ? 2 : 1));
+            return;
+        }
+    }
+    if (req.print == 5) {
+        for (const std::string& v : req.bands)
+            if (seamcal_num(v) < 0.) {
+                fail(_L("Retraction lengths can't be negative."));
+                return;
+            }
+        req.waits = seamcal_parse(m_tiBands2->GetTextCtrl()->GetValue(), false, 7, 7);
+        bool ok = !req.waits.empty();
+        for (const std::string& v : req.waits)
+            ok = ok && seamcal_num(v) >= 0.;
+        if (!ok) {
+            fail(_L("Enter 7 wait times in seconds (posts 2-8), none negative."));
             return;
         }
     }

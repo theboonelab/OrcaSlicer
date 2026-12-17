@@ -18187,11 +18187,13 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
     const int n_filaments = wxGetApp().filaments_cnt();
     if (req.print == 4 && n_filaments < 2)
         return _u8L("The nozzle swap print needs two filaments in the project.");
-    if (req.print < 1 || req.print > 4 || req.bands.size() < 2 || req.slot < 0 || req.slot >= n_filaments)
+    if (req.print < 1 || req.print > 5 || req.bands.size() < 2 || req.slot < 0 || req.slot >= n_filaments)
         return _u8L("Invalid seam & retraction test settings.");
     if (req.print == 2 && req.speeds.size() != 3)
         return _u8L("Invalid seam & retraction test settings.");
     if (req.print == 4 && (req.toolchange.size() != 2 || req.bias.size() != 2))
+        return _u8L("Invalid seam & retraction test settings.");
+    if (req.print == 5 && req.waits.size() != 7)
         return _u8L("Invalid seam & retraction test settings.");
 
     const double          base = 1.0, band = 5.0;
@@ -18207,7 +18209,10 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
     const double tower_w = 72., tower_d = 12.;
     // Print 3: two rows of towers at 24 mm pitch, the longer (front) row 7 towers; both rows end at the same +X end.
     const double p3_pitch = 24.;
-    const double row_w   = (req.print == 3 ? 7. * p3_pitch : 3. * tower_w) + 2. + ruler_width(req.bands) + 1.;
+    // Print 5: one row of 8 posts at 25 mm pitch on one base strip.
+    const double p5_pitch = 25.;
+    const double row_w    = (req.print == 3 ? 7. * p3_pitch : req.print == 5 ? 8. * p5_pitch : 3. * tower_w) + 2. +
+                         ruler_width(req.bands) + 1.;
     // Print 4 has no ruler: its towers have a fixed size.
     if (req.print != 4 && x_min + row_w > x_max)
         return _u8L("The band values are too long for the ruler beside the test objects: use shorter values.");
@@ -18448,6 +18453,28 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         ruler("seamcal_ruler_2", x_end, yc_front - 1., yc_front - 12., yc_front + 12.);
         for (int k : {1, 3, 5})
             tie(x_end - p3_pitch * k, yc_front + 12., yc_back - 12.);
+    } else if (req.print == 5) {
+        // Retraction x wait, read from behind: one row of 8 round posts (D10, one wall, hollow, scarf off) 25 mm apart
+        // on one base strip 200 x 22 x 1.0 mm, visited from +X to -X on every layer: post 1 at the +X end (left seen
+        // from behind), each post's seam at its back point. Up the height one band of retraction length per value. On
+        // every 5th layer above the base (the 3rd, 8th, ...; reserved keys dwell / dwell_every) the travel into posts 2-8
+        // waits halfway, lifted as the departure leaves it, for that post's seconds; post 1 comes after the layer
+        // change (no wait). Each post's wait ("0" for post 1) is cut through the base in front of it.
+        const double depth = 22., yc = 128., yp = yc + 5.; // post centres: the posts end 1 mm short of the base's back edge
+        const double x0 = (x_min + x_max - row_w) / 2., x_end = x0 + 8. * p5_pitch;
+        indexed_triangle_set row = seamcal_moved(its_make_cube(8. * p5_pitch, depth, base), x0, yc - depth / 2., 0.);
+        for (int k = 0; k < 8; ++k)
+            its_merge(row, seamcal_moved(its_make_cylinder(5., height, 2. * PI / 128.), x_end - p5_pitch * (k + 0.5), yp, 0.));
+        ModelObject *obj = add("seamcal5_row", row, extruder, 1);
+        test_object(obj, "base=1;band=5;order=-x;seam_outer=0.5,1;retraction_length=" + bands + ";dwell=" + join(req.waits) +
+                             ";dwell_every=5");
+        scarf_off(obj);
+        indexed_triangle_set numbers;
+        for (int k = 0; k < 8; ++k)
+            its_merge(numbers, seamcal_flat_text(k == 0 ? std::string("0") : seamcal_shown(req.waits[size_t(k - 1)]),
+                                                 x_end - p5_pitch * (k + 0.5), yc - 5.5, base + 0.4, number_dims));
+        cut(obj, numbers);
+        ruler("seamcal_ruler", x_end, yp + 4.4, yc - depth / 2., yc + depth / 2.);
     } else {
         // Nozzle swap, read as idle time: two towers, filament 1 at -X (right seen from behind), filament 2 at +X, 30 mm
         // apart. Tower: a box 70 x 10 mm, 2 walls, hollow (sparse infill 0, no top shells), outer wall first, walls
