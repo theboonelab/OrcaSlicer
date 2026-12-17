@@ -353,9 +353,16 @@ public:
         // On leaving the object for another object on the same layer, retract (and wipe) with this object's values
         // before the next object's values replace them; without it the departure uses the next object's values.
         bool               retract_on_leave = false;
+        // Nozzle swap: seconds the outgoing nozzle waits at the chute before each swap-out above the base, one band
+        // per value (empty = no swap block), and the prime after the wait (mm, constant). See calib_swap_block().
+        std::vector<double>      swap_dwell;
+        std::vector<std::string> swap_dwell_text;
+        double                   swap_prime = 10.;
         std::vector<Entry> entries;
         // Index into Entry::values for a height above the object's bottom; -1 = keep the print's value.
         int value_index(const Entry &entry, double z) const;
+        // The same for a list of n values.
+        int value_index(size_t n, double z) const;
     };
     // Parses a spec; returns an empty string or the error ("entry '<entry>': <reason>").
     static std::string calib_object_parse(const std::string &spec, const PrintConfig &config, CalibObjectSpec &out);
@@ -785,8 +792,19 @@ protected:
     std::optional<Vec2d>                                         m_calib_seam_outer, m_calib_seam_inner; // current instance
     bool                                                         m_calib_retract_on_leave = false; // instance printed last
     double                                                       m_calib_leave_z = 0.;             // its print_z
+    // swap_dwell of the instance printed last, above its base: read at that filament's swap-out.
+    struct CalibSwap
+    {
+        unsigned int filament = 0;
+        std::string  object;
+        double       dwell = 0.;
+        std::string  dwell_text;
+        double       prime = 10.;
+    };
+    std::optional<CalibSwap>                                     m_calib_swap;
     void        calib_objects_init(const Print &print);
     std::string calib_object_apply(const PrintObject &object, const Layer *layer, unsigned int filament_id);
+    std::string calib_swap_block();
     // scaled G-code resolution
     double                              m_scaled_resolution;
     GCodeWriter                         m_writer;

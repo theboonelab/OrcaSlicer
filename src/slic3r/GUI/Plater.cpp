@@ -18191,7 +18191,7 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         return _u8L("Invalid seam & retraction test settings.");
     if (req.print == 2 && req.speeds.size() != 3)
         return _u8L("Invalid seam & retraction test settings.");
-    if (req.print == 4 && (req.bands2.size() != req.bands.size() || req.toolchange.size() != 2))
+    if (req.print == 4 && (req.toolchange.size() != 2 || req.bias.size() != 2))
         return _u8L("Invalid seam & retraction test settings.");
 
     const double          base = 1.0, band = 5.0;
@@ -18208,15 +18208,8 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
     // Print 3: two rows of towers at 24 mm pitch, the longer (front) row 7 towers; both rows end at the same +X end.
     const double p3_pitch = 24.;
     const double row_w   = (req.print == 3 ? 7. * p3_pitch : 3. * tower_w) + 2. + ruler_width(req.bands) + 1.;
-    // Print 4: each fin stands on the outer side of its cylinder (x 113 and 143), as wide as its values (below).
-    auto fin_width = [&text](const std::vector<std::string> &values) {
-        double tw = 0.;
-        for (const std::string &v : values)
-            tw = std::max(tw, seamcal_text_width(v, text));
-        return std::ceil(tw + 3.);
-    };
-    if (req.print != 4 ? x_min + row_w > x_max :
-                         113. - 8. - fin_width(req.bands) < x_min || 143. + 8. + fin_width(req.bands2) > x_max)
+    // Print 4 has no ruler: its towers have a fixed size.
+    if (req.print != 4 && x_min + row_w > x_max)
         return _u8L("The band values are too long for the ruler beside the test objects: use shorter values.");
 
     new_project(false, false, _L("Seam & retraction test"));
@@ -18266,7 +18259,7 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         obj->ensure_on_bed();
     };
     // Meshes are built in plate coordinates; the object lands where its mesh is. Volumes added to the object later
-    // (numbers cut through a base, the fin core) use the same coordinates.
+    // (numbers cut through a base, print 4's band marks) use the same coordinates.
     auto add = [this, &place](const std::string &name, const indexed_triangle_set &its, int ext, int walls) {
         ModelObject *obj = model().add_object();
         obj->name        = name;
@@ -18456,37 +18449,38 @@ std::string Plater::calib_seam_retraction(const SeamCalibRequest &req)
         for (int k : {1, 3, 5})
             tie(x_end - p3_pitch * k, yc_front + 12., yc_back - 12.);
     } else {
-        // Two cylinders D16 mm, 2 walls, outer wall first, 30 mm apart: filament 1 left, filament 2 right. Each carries
-        // its band values on a fin sticking out to the side away from the other cylinder, values on the fin's back face
-        // (read from behind), its filament number on the fin's front face (same object: a separate scale object would
-        // print first after a swap or last before one and take the restart or the swap-out values). The fin ends at
-        // the cylinder's top and has a solid core on every layer (modifier: 100 % infill over the fin), so every layer
-        // ends in the fin and every layer without a swap starts the seam after the same travel from the fin (10 mm or
-        // more), in every band; a walls-only fin ended a layer in the fin only where the digits left gap infill.
-        const SeamcalTextDims number_text{3.0, 5.0, 0.9, 0.6, 0.6};
+        // Nozzle swap, read as idle time: two towers, filament 1 at -X (right seen from behind), filament 2 at +X, 30 mm
+        // apart. Tower: a box 70 x 10 mm, 2 walls, hollow (sparse infill 0, no top shells), outer wall first, walls
+        // counter-clockwise seen from above. Base 1.0 mm, then bands of 6 layers, one per dwell value: at every swap-out
+        // above the base the outgoing nozzle waits at the chute for its band's seconds (reserved key swap_dwell), so the
+        // parked nozzle's idle time grows by that. seam_outer=1,1: the outer wall starts at the back +X corner and, going
+        // counter-clockwise, runs the 70 mm back face first, so the restart after a swap shows on the flat back face.
+        // The loop reaches the +X end face last before the corner; that face carries a notch at each band boundary.
+        const auto  *lh_opt = print_config.option<ConfigOptionFloat>("layer_height");
+        const double lh     = lh_opt != nullptr && lh_opt->value > 0. ? lh_opt->value : 0.2;
+        const double band4  = std::round(6. * lh * 1e4) / 1e4;
+        char         band_text[32];
+        snprintf(band_text, sizeof(band_text), "%g", band4);
+        const double tower_x = 70., tower_y = 10., gap = 30., cy = 128., notch_depth = 0.5, notch_width = 4.;
+        const double h = base + band4 * req.bands.size();
         for (int i = 0; i < 2; ++i) {
-            const std::vector<std::string> &vals = i == 0 ? req.bands : req.bands2;
-            const double width = fin_width(vals);
-            const double h     = base + band * vals.size();
-            const double cx = 113. + 30. * i, cy = 128.;
-            // Text area of the fin, x from fx to fx + width; the fin reaches 1 mm into the cylinder's wall.
-            const double fx = i == 0 ? cx - 8. - width : cx + 8.;
-            indexed_triangle_set its = seamcal_moved(its_make_cylinder(8., h, 2. * PI / 128.), cx, cy, 0.);
-            its_merge(its, seamcal_moved(its_make_cube(width + 1., 4., h), i == 0 ? fx : cx + 7., cy - 2., 0.));
-            seamcal_add_scale(its, vals, base, band, fx, width, cy + 2., text, true, true);
-            const std::string number = std::to_string(i + 1);
-            seamcal_add_text(its, number, fx + (width - seamcal_text_width(number, number_text)) / 2., (h - number_text.h) / 2.,
-                             cy - 2., number_text);
-            ModelObject *obj = add("seamcal4_" + std::to_string(i + 1) + "_slot" + std::to_string(i + 1), its, i + 1, 2);
-            // Core: the fin's full length out from the cylinder's side, both faces' digits included, full height.
-            ModelVolume *core = obj->add_volume(TriangleMesh(seamcal_moved(its_make_cube(width + 1., 6.2, h), i == 0 ? fx - 1. : fx,
-                                                                           cy - 3.1, 0.)),
-                                                ModelVolumeType::PARAMETER_MODIFIER);
-            core->name = "fin core";
-            core->config.set_key_value("sparse_infill_density", new ConfigOptionPercent(100));
-            test_object(obj, "filament=" + std::to_string(i + 1) + ";retract_restart_extra_toolchange=" + join(vals) +
-                                 ";retract_length_toolchange=" + req.toolchange[size_t(i)]);
+            const double x0 = 128. - gap / 2. - tower_x + i * (tower_x + gap);
+            ModelObject *obj = add("seamcal4_" + std::to_string(i + 1) + "_slot" + std::to_string(i + 1),
+                                   seamcal_moved(its_make_cube(tower_x, tower_y, h), x0, cy - tower_y / 2., 0.), i + 1, 2);
+            // Band marks: notches 0.5 mm deep, 4 mm wide (clear of the back face), two layers tall, centred on each band's
+            // lower boundary, cut into the +X end face.
+            indexed_triangle_set notches;
+            for (size_t b = 0; b < req.bands.size(); ++b)
+                its_merge(notches, seamcal_moved(its_make_cube(notch_depth + 0.5, notch_width, 2. * lh), x0 + tower_x - notch_depth,
+                                                 cy - notch_width / 2., base + b * band4 - lh));
+            ModelVolume *marks = obj->add_volume(TriangleMesh(notches), ModelVolumeType::NEGATIVE_VOLUME);
+            marks->name        = "band marks";
+            test_object(obj, "filament=" + std::to_string(i + 1) + ";band=" + band_text + ";swap_dwell=" + bands +
+                                 ";retract_length_toolchange=" + req.toolchange[size_t(i)] +
+                                 ";retract_restart_extra_toolchange=" + req.bias[size_t(i)] + ";seam_outer=1,1");
             obj->config.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::OuterInner));
+            obj->config.set_key_value("wall_direction", new ConfigOptionEnum<WallDirection>(WallDirection::CounterClockwise));
+            obj->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
         }
     }
 

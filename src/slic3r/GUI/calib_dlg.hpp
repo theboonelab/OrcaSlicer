@@ -154,6 +154,8 @@ protected:
     TextInput*    m_tiBands2;
     wxStaticText* m_extra_text;
     TextInput*    m_tiExtra;
+    wxStaticText* m_idle_text;  // print 4: the filament presets' Idle temperature, read-only
+    wxStaticText* m_idle_value;
     wxStaticText* m_legend;
 };
 

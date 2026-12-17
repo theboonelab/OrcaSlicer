@@ -1201,6 +1201,14 @@ std::string seamcal_current(int slot, const std::string& key)
     return mach.empty() ? std::string("0") : mach[j < mach.size() ? j : 0];
 }
 
+// Idle temperature (idle_temperature: one value per filament, no variants) of 0-based `slot`; 0 = not set.
+int seamcal_idle_temperature(int slot)
+{
+    const DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config(false);
+    const auto*              o   = cfg.option<ConfigOptionInts>("idle_temperature");
+    return o != nullptr && size_t(slot) < o->values.size() ? o->values[size_t(slot)] : 0;
+}
+
 double seamcal_num(const std::string& s)
 {
     try {
@@ -1314,14 +1322,15 @@ const wxString seamcal_legend[4] = {
     "  12  wipe on\n"
     "  13  wipe on + Wipe inward\n"
     "Towers 8-13 change only that from tower 7.",
-    "Up the height: Extra length on restart (Toolchange), one band per value. Seen from behind: right\n"
-    "cylinder = filament 1, left = filament 2; each has its values on the back face of a fin on its outer side\n"
-    "and its filament number on the fin's front face.\n"
-    "Toolchange retraction length stays the same for the whole print (one value per filament).\n"
-    "Each cylinder's seam line alternates layer by layer: a restart after a nozzle swap, then a normal restart\n"
-    "(after a retraction and the travel from the fin, the same in every band). Compare band with band, never single\n"
-    "layers: the band whose seam line looks most even from layer to layer is where the swap restart matches the\n"
-    "normal one. Make this print after print 2's pick is in the preset. Needs two filaments in the project."};
+    "Up the height: swap dwell, one band per value (6 layers each), lowest band at the bottom.\n"
+    "Bands = seconds the outgoing nozzle waits at the chute before each swap; the parked nozzle's idle time grows by\n"
+    "that. Read the slit after each swap on the back face.\n"
+    "Seen from behind: right tower = filament 1, left = filament 2. A notch on each tower's left end face marks the\n"
+    "start of each band.\n"
+    "Toolchange retraction length and the Extra length on restart (Toolchange) bias stay the same for the whole\n"
+    "print (one value per filament).\n"
+    "The parked nozzle drops to the Idle temperature of its filament preset (shown above; set it in the Filament\n"
+    "tab, Basic information). Needs two filaments in the project."};
 } // namespace
 
 SeamRetraction_Test_Dlg::SeamRetraction_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
@@ -1371,6 +1380,10 @@ SeamRetraction_Test_Dlg::SeamRetraction_Test_Dlg(wxWindow* parent, wxWindowID id
     m_extra_text = new wxStaticText(this, wxID_ANY, "", wxDefaultPosition, st_size);
     m_tiExtra    = new TextInput(this, "", "", "", wxDefaultPosition, ti_size);
     row(m_extra_text, m_tiExtra);
+    m_idle_text  = new wxStaticText(this, wxID_ANY, _L("Idle temperature (filament presets): filament 1, filament 2"),
+                                    wxDefaultPosition, st_size);
+    m_idle_value = new wxStaticText(this, wxID_ANY, "", wxDefaultPosition, ti_size);
+    row(m_idle_text, m_idle_value);
 
     m_legend = new wxStaticText(this, wxID_ANY, "");
     settings_sizer->Add(m_legend, 0, wxALL, FromDIP(8));
@@ -1409,9 +1422,11 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
         m_bands_text->SetLabel(_L("Seam gap, bottom to top (% or mm)"));
         break;
     default:
-        m_bands_text->SetLabel(_L("Filament 1: Extra length on restart (Toolchange), bottom to top (mm)"));
-        m_bands2_text->SetLabel(_L("Filament 2: Extra length on restart (Toolchange), bottom to top (mm)"));
+        m_bands_text->SetLabel(_L("Swap dwell, bottom to top (s)"));
+        m_bands2_text->SetLabel(_L("Extra length on restart (Toolchange) bias: filament 1, filament 2 (mm)"));
         m_extra_text->SetLabel(_L("Toolchange retraction length: filament 1, filament 2 (mm)"));
+        m_idle_value->SetLabel(wxString::Format("%d, ", seamcal_idle_temperature(0)) +
+                               (two ? wxString::Format("%d", seamcal_idle_temperature(1)) : wxString()) + " " + _L("\u2103" /* °C */));
         break;
     }
     if (fill_defaults) {
@@ -1431,8 +1446,8 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
         }
         case 3: m_tiBands->GetTextCtrl()->SetValue("0%, 10%, 15%, 25%, 50%, 75%, 100%, 125%"); break;
         default:
-            m_tiBands->GetTextCtrl()->SetValue(seamcal_steps(cur(0, "retract_restart_extra_toolchange"), 0.04));
-            m_tiBands2->GetTextCtrl()->SetValue(two ? seamcal_steps(cur(1, "retract_restart_extra_toolchange"), 0.04) : wxString());
+            m_tiBands->GetTextCtrl()->SetValue("0, 30, 60, 120, 240");
+            m_tiBands2->GetTextCtrl()->SetValue("-0.25, -0.25");
             m_tiExtra->GetTextCtrl()->SetValue(seamcal_fmt(cur(0, "retract_length_toolchange")) + ", " +
                                                (two ? seamcal_fmt(cur(1, "retract_length_toolchange")) : std::string()));
             break;
@@ -1442,6 +1457,8 @@ void SeamRetraction_Test_Dlg::refresh(bool fill_defaults)
     m_tiBands2->Show(print == 4);
     m_extra_text->Show(print == 2 || print == 4);
     m_tiExtra->Show(print == 2 || print == 4);
+    m_idle_text->Show(print == 4);
+    m_idle_value->Show(print == 4);
     m_legend->SetLabel(seamcal_legend[print - 1]);
     Layout();
     Fit();
@@ -1466,14 +1483,32 @@ void SeamRetraction_Test_Dlg::on_start(wxCommandEvent& event)
         return;
     }
     if (req.print == 4) {
-        req.bands2 = seamcal_parse(m_tiBands2->GetTextCtrl()->GetValue(), false, 2, 8);
-        if (req.bands2.size() != req.bands.size()) {
-            fail(_L("Enter the same number of band values (2 to 8) for both filaments."));
+        for (const std::string& v : req.bands)
+            if (seamcal_num(v) < 0.) {
+                fail(_L("Swap dwell times can't be negative."));
+                return;
+            }
+        req.bias = seamcal_parse(m_tiBands2->GetTextCtrl()->GetValue(), false, 2, 2);
+        if (req.bias.empty()) {
+            fail(_L("Enter two Extra length on restart (Toolchange) bias values, filament 1 and filament 2."));
             return;
         }
         req.toolchange = seamcal_parse(m_tiExtra->GetTextCtrl()->GetValue(), false, 2, 2);
         if (req.toolchange.empty()) {
             fail(_L("Enter two toolchange retraction lengths, filament 1 and filament 2."));
+            return;
+        }
+        // The parked nozzle's temperature comes from each filament preset (idle_temperature); 0 = off.
+        const bool idle1 = seamcal_idle_temperature(0) > 0;
+        const bool idle2 = seamcal_idle_temperature(1) > 0;
+        if (!idle1 && !idle2) {
+            fail(_L("Set Idle temperature (Filament tab \u2192 Basic information) in the filament presets of filaments 1 and 2 first."));
+            return;
+        }
+        if (!idle1 || !idle2) {
+            // TRN %d is the filament slot number (1 or 2).
+            fail(wxString::Format(_L("Set Idle temperature (Filament tab \u2192 Basic information) in the filament preset of filament %d first."),
+                                  idle1 ? 2 : 1));
             return;
         }
     }

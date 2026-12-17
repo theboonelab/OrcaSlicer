@@ -417,10 +417,10 @@ public:
     {
         int                      print = 1;  // 1 stringing, 2 restart, 3 seam closure, 4 nozzle swap
         int                      slot  = 0;  // 0-based filament slot (prints 1-3)
-        std::vector<std::string> bands;      // band values up the height (print 4: slot 1)
-        std::vector<std::string> bands2;     // print 4: slot 2
+        std::vector<std::string> bands;      // band values up the height (print 4: swap dwell, s)
         std::vector<std::string> speeds;     // print 2: low, current, high deretraction speed
         std::vector<std::string> toolchange; // print 4: toolchange retraction length, slot 1 and slot 2
+        std::vector<std::string> bias;       // print 4: Extra length on restart (Toolchange), slot 1 and slot 2
     };
     // Builds the plate; returns an empty string or the reason no plate was built.
     std::string calib_seam_retraction(const SeamCalibRequest& request);

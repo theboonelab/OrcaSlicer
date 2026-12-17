@@ -8888,7 +8888,12 @@ static bool calib_number(const std::string &s, double &out)
 
 int GCode::CalibObjectSpec::value_index(const Entry &entry, double z) const
 {
-    const int n = int(entry.values.size());
+    return value_index(entry.values.size(), z);
+}
+
+int GCode::CalibObjectSpec::value_index(size_t count, double z) const
+{
+    const int n = int(count);
     if (n == 1)
         return 0; // constant: every height, the base included
     if (z <= base + EPSILON)
@@ -8939,6 +8944,28 @@ std::string GCode::calib_object_parse(const std::string &spec, const PrintConfig
             if (texts.size() != 1 || (texts.front() != "0" && texts.front() != "1"))
                 return fail("not 0 or 1");
             out.retract_on_leave = texts.front() == "1";
+            continue;
+        }
+        if (key == "swap_dwell") {
+            // Seconds the outgoing nozzle waits at the chute before each swap-out above the base (calib_swap_block).
+            for (const std::string &t : texts) {
+                double v = 0.;
+                if (!calib_number(t, v))
+                    return fail("can't read '" + t + "' as seconds");
+                if (v < 0.)
+                    return fail("below 0");
+                out.swap_dwell.push_back(v);
+            }
+            out.swap_dwell_text = texts;
+            continue;
+        }
+        if (key == "swap_prime") {
+            double v = 0.;
+            if (texts.size() != 1 || !calib_number(texts.front(), v))
+                return fail("not one number");
+            if (v < 0.)
+                return fail("below 0");
+            out.swap_prime = v;
             continue;
         }
         if (key == "seam_outer" || key == "seam_inner") {
@@ -9015,6 +9042,7 @@ void GCode::calib_objects_init(const Print &print)
     m_calib_seam_outer.reset();
     m_calib_seam_inner.reset();
     m_calib_retract_on_leave = false;
+    m_calib_swap.reset();
     for (const PrintObject *object : print.objects()) {
         const std::string &text = object->config().calib_object_overrides.value;
         if (calib_trim(text).empty())
@@ -9056,6 +9084,7 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
     m_calib_tail = 0.;
     m_calib_seam_outer.reset();
     m_calib_seam_inner.reset();
+    m_calib_swap.reset();
 
     auto it = m_calib_specs.find(&object);
     if (it == m_calib_specs.end() || layer == nullptr)
@@ -9070,6 +9099,11 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
         m_calib_tail       = spec.tail;
         m_calib_seam_outer = spec.seam_outer;
         m_calib_seam_inner = spec.seam_inner;
+        if (!spec.swap_dwell.empty()) {
+            const size_t i = size_t(std::max(0, spec.value_index(spec.swap_dwell.size(), z)));
+            m_calib_swap   = CalibSwap{filament_id, object.model_object()->name, spec.swap_dwell[i], spec.swap_dwell_text[i],
+                                       spec.swap_prime};
+        }
     }
     const size_t column = get_filament_config_index(int(filament_id));
     std::string  applied;
@@ -9093,6 +9127,64 @@ std::string GCode::calib_object_apply(const PrintObject &object, const Layer *la
     char zbuf[32];
     snprintf(zbuf, sizeof(zbuf), "%.3f", z);
     return leave + "; calib_object_overrides: " + object.model_object()->name + " z=" + zbuf + applied + "\n";
+}
+
+// Patched: seam & retraction calibration (swap_dwell). At a swap-out after an instance printed above its base with
+// swap_dwell, right after the toolchange retract and before the Change Filament G-code: the outgoing nozzle goes to the
+// chute, waits, restores the toolchange retract and primes, wipes and retracts by the toolchange length again, still at
+// its print temperature (its idle window starts at the Change Filament G-code's T line, after this block). Relative E;
+// Orca's retract booking is unchanged (still retracted by the toolchange length).
+std::string GCode::calib_swap_block()
+{
+    if (!m_calib_swap)
+        return {};
+    const CalibSwap swap = *m_calib_swap;
+    m_calib_swap.reset();
+    const Extruder *fil = m_writer.filament();
+    if (fil == nullptr || fil->id() != swap.filament)
+        return {};
+    const double tc = fil->retract_length_toolchange();
+    const double z  = m_max_layer_z + 3.;
+    char         buf[64];
+    std::string  gcode = "; swap_dwell " + swap.dwell_text + " (" + swap.object + ")\n";
+    gcode += "M106 P1 S0\n";
+    snprintf(buf, sizeof(buf), "G1 Z%.3f F1200\n", z);
+    gcode += buf;
+    gcode += "G150.3\nM400\n";
+    // The dwell, in pieces of up to 5 s, each after a 0.02 mm Z step up and back. Orca's time estimate books a G4's
+    // time on the first move after its last synchronisation (the start of the layer), and the pre-heat can only go
+    // between moves: one G4 made the parked nozzle's window look spent at its first move (no pre-cool, no pre-heat),
+    // and would put the pre-heat before the whole dwell. "G4 S0" books the layer's moves first; each piece's time
+    // then lands on its own Z step.
+    if (swap.dwell > 0.) {
+        gcode += "G4 S0 ; book the moves so far before the dwell (time estimate)\n";
+        constexpr double piece   = 5.;
+        double           left    = swap.dwell;
+        while (left > 1e-6) {
+            const double s = std::min(piece, left);
+            left -= s;
+            snprintf(buf, sizeof(buf), "G1 Z%.3f F600\nG1 Z%.3f F600\n", z + 0.02, z);
+            gcode += buf;
+            const long ms = std::lround(s * 1000.);
+            if (ms % 1000 == 0)
+                snprintf(buf, sizeof(buf), "G4 S%ld\n", ms / 1000);
+            else
+                snprintf(buf, sizeof(buf), "G4 P%ld\n", ms);
+            gcode += buf;
+        }
+    }
+    snprintf(buf, sizeof(buf), "G1 E%.3f F300\n", tc + swap.prime);
+    gcode += buf;
+    gcode += "M400\nG150.2\nG150.1 F8000\nM400\n";
+    snprintf(buf, sizeof(buf), "G1 E-%.3f F%d\n", tc, fil->retract_speed() * 60);
+    gcode += buf;
+    // The head ends at the wiper, lifted: the writer no longer knows XY (no spiral lift around a wrong point) and lifts
+    // from the block's Z.
+    m_writer.set_current_position_clear(false);
+    Vec3d pos = m_writer.get_position();
+    pos.z()   = z;
+    m_writer.set_position(pos);
+    return gcode;
 }
 
 void GCode::apply_print_config(const PrintConfig &print_config)
@@ -12133,6 +12225,10 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     // first prime, to match the restore Orca books); the move goes.
     if (m_initial_toolchange)
         gcode.clear();
+    // Patched: seam & retraction calibration (swap_dwell): the outgoing nozzle's chute wait, prime and wipe, right after
+    // its toolchange retract and before anything else of the swap.
+    else if (m_calib_objects_active)
+        gcode += this->calib_swap_block();
 
     // Always reset the extrusion path, even if the tool change retract is set to zero.
     m_wipe.reset_path();

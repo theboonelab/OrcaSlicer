@@ -995,6 +995,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             // Orca (X2D): the exported g-code's M109 waits, by line id. A pre-heat aims at what the toolchange
             // at its window's end waits for.
             std::vector<HeaterWait> heater_waits;
+            // Patched: the filaments' idle_temperature (0 = off). A window whose last filament has one cools
+            // no lower than it and pre-heats to the full temperature its toolchange waits for.
+            std::vector<int> filament_idle_temps;
 
             struct ExtruderFreeBlock {
                 unsigned int free_lower_gcode_id;
@@ -1090,7 +1093,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 float curr_temp,
                 float target_temp,
                 bool pre_cooling,
-                bool pre_heating
+                bool pre_heating,
+                int idle_temp = 0
             );
 
             void build_by_filament_blocks(const std::vector<ExtruderPreHeating::FilamentUsageBlock>& filament_usage_blocks);
@@ -1298,6 +1302,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<double> m_hotend_heating_rate{ 2.f };
         std::vector<int> m_filament_pre_cooling_temp{ 0 };
         std::vector<double> m_filament_preheat_temperature_delta;
+        std::vector<int> m_filament_idle_temps; // Patched: idle_temperature
         bool m_enable_pre_heating{ false };
         bool m_handle_hotend_as_extruder{ false };
         bool m_has_filament_switcher{ false };

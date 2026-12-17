@@ -8788,7 +8788,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("idle_temperature", coInts);
     def->label = L("Idle temperature");
     def->tooltip = L("Nozzle temperature when the tool is currently not used in multi-tool setups. "
-                     "This is only used when 'Ooze prevention' is active in Print Settings. Set to 0 to disable.");
+                     "This is only used when 'Ooze prevention' is active in Print Settings. Set to 0 to disable. "
+                     "On printers with two hotends that swap (e.g. X2D) it is also the temperature the parked nozzle drops to "
+                     "while the other one prints; it heats back to printing temperature in time for its next swap.");
     def->sidetext = L(u8"\u2103" /* °C */);	// degrees Celsius, CIS languages need translation
     def->min = 0;
     def->max = max_temp;
