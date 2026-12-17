@@ -72,7 +72,8 @@ public:
     // Set current extruder position. Only applicable with absolute extruder addressing.
     void   set_position(double e) { m_E = e; }
     // Sets current retraction value & restart extra filament amount if retracted > 0.
-    void   set_retracted(double retracted, double restart_extra);
+    // toolchange: the restart extra stands until the restore, as after a toolchange retract (m_restart_extra_toolchange).
+    void   set_retracted(double retracted, double restart_extra, bool toolchange = false);
     
     double filament_diameter() const;
     double filament_crossection() const { return this->filament_diameter() * this->filament_diameter() * 0.25 * PI; }

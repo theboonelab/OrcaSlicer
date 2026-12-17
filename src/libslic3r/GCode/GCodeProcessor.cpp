@@ -2212,10 +2212,23 @@ void GCodeProcessor::PreCoolingInjector::process_pre_cooling_and_heating(TimePro
 
     for (auto& elem : per_extruder_free_blocks) {
         auto& extruder_free_blcoks = elem.second;
-        for (auto iter = extruder_free_blcoks.begin(); iter != extruder_free_blcoks.end(); ++iter) {
-            bool is_end = std::next(iter) == extruder_free_blcoks.end();
+        for (auto it = extruder_free_blcoks.begin(); it != extruder_free_blcoks.end(); ++it) {
+            bool is_end = std::next(it) == extruder_free_blcoks.end();
             bool apply_pre_cooling = true;
             bool apply_pre_heating = is_end ? false : true;
+            // Patched (idle_temperature): the window from print start to an extruder's first use has no last filament
+            // (-1: 140 °C assumed, no idle floor). When the filament it starts with has an Idle temperature, the window
+            // is that filament's: the X2D start G-code primes every nozzle the print uses at print temperature and
+            // parks it, so it cools from there to the Idle temperature and is heated back for its first swap. Before,
+            // a long window cooled it to 25 °C and a short one heated it to print temperature at print start.
+            ExtruderFreeBlock start_window;
+            const ExtruderFreeBlock* iter = &*it;
+            if (it->last_filament_id < 0 && it->next_filament_id >= 0 && it->next_filament_id < (int) filament_idle_temps.size() &&
+                filament_idle_temps[it->next_filament_id] > 0) {
+                start_window                  = *it;
+                start_window.last_filament_id = it->next_filament_id;
+                iter                          = &start_window;
+            }
             float curr_temp = get_nozzle_temp(iter->last_filament_id, false, true, false);
             // Patched (idle_temperature): when the window's last filament has one, it is the bottom of the
             // window's cooling, and the pre-heat aims at the full temperature the toolchange waits for (no preheat

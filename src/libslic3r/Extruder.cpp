@@ -145,21 +145,23 @@ double Extruder::unretract()
 
 // Setting the retract state from the script.
 // Sets current retraction value & restart extra filament amount if retracted > 0.
-void Extruder::set_retracted(double retracted, double restart_extra)
+void Extruder::set_retracted(double retracted, double restart_extra, bool toolchange)
 {
     if (retracted < - EPSILON)
         throw Slic3r::RuntimeError(_u8L("Custom G-code reports negative z_retracted."));
-    if (restart_extra < - EPSILON)
+    // Patched: a negative restart extra is allowed, as in the "Extra length on restart" settings, as long as the restore
+    // (retracted + restart extra) is not negative. Before, any negative value failed the slice and a small one became 0.
+    if (retracted + restart_extra < - EPSILON || (retracted <= EPSILON && restart_extra < - EPSILON))
         throw Slic3r::RuntimeError(_u8L("Custom G-code reports negative z_restart_extra."));
 
     if (retracted > EPSILON) {
         m_retracted     = retracted;
-        m_restart_extra = restart_extra < EPSILON ? 0 : restart_extra;
+        m_restart_extra = std::abs(restart_extra) < EPSILON ? 0 : restart_extra;
     } else {
         m_retracted     = 0;
         m_restart_extra = 0;
     }
-    m_restart_extra_toolchange = false;
+    m_restart_extra_toolchange = toolchange && retracted > EPSILON;
 }
 
 // Used filament volume in mm^3.
