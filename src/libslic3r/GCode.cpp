@@ -8734,6 +8734,15 @@ LayerResult GCode::process_layer(
 
     }
 
+    // Patched: seam & retraction calibration. The last instance on this layer asked to leave retracted with its own
+    // values (retract_on_leave=1): retract and wipe here, before the layer change and any layer-end timelapse. Left to
+    // the next layer, the retraction ran after that layer's first instance had applied its own values (a ruler on a
+    // filament with Wipe off → no wipe).
+    if (m_calib_retract_on_leave) {
+        gcode += this->retract();
+        m_calib_retract_on_leave = false;
+    }
+
     // Belt brim orphan sweep (Finding C).  A coincident belt_brim_by_layer band lives on
     // an object layer, but that layer can yield no InstanceVisit above - a zero-extrusion
     // lead-in slice with no coinciding support - so the in-visit emit never fired and the
