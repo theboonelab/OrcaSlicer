@@ -1511,6 +1511,9 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "wipe_on_loops"
             || opt_key == "wipe_speed") {
             steps.emplace_back(posPerimeters);
+            // Patched (support foot on interface): the support base layer standing on the raft / interface takes these.
+            if (opt_key == "initial_layer_line_width" || opt_key == "raft_contact_initial_line_width")
+                steps.emplace_back(posSupportMaterial);
         } else if (
             opt_key == "small_area_infill_flow_compensation_model") {
             steps.emplace_back(posSlice);
@@ -1863,12 +1866,16 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "wipe_inward_distance"
             || opt_key == "spiral_starting_flow_ratio"
             || opt_key == "spiral_finishing_flow_ratio"
-            || opt_key == "support_contact_rectilinear"
-            || opt_key == "support_contact_speed"
+            || opt_key == "support_contact_rectilinear") {
+            invalidated |= m_print->invalidate_step(psGCodeExport);
+        } else if (
+               opt_key == "support_contact_speed"
             || opt_key == "support_contact_flow_ratio"
             || opt_key == "support_contact_initial_line_width"
             || opt_key == "support_contact_infill_first"
             || opt_key == "raft_contact_infill_first") {
+            // Patched (support foot on interface): these also decide the support base layer standing on the raft / interface.
+            steps.emplace_back(posSupportMaterial);
             invalidated |= m_print->invalidate_step(psGCodeExport);
         } else if (
                opt_key == "flush_into_infill"

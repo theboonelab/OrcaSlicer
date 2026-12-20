@@ -1546,6 +1546,272 @@ SupportGeneratorLayersPtr generate_support_layers(
     return layers_sorted;
 }
 
+// Patched (support foot on interface): a base layer (support filament) standing directly on support printed with a
+// different interface filament (the raft, or bottom contact / bottom interface layers on a part) gets the settings the
+// object's own lines get there (GCode.cpp, namespace support_contact). Its pieces over that support are marked
+// support_contact: Raft/interface contact flow ratio, and Speed on support contact (on the raft: the first layer speeds of
+// the object's first layer on the raft, GCode::_extrude_piece()). With Initial layer line width on support contact (on the
+// raft: on raft contact) its fill over that support is a solid zigzag at Initial layer line width; on the raft the sheath
+// takes that width too, as the object's walls do there. With Fill before walls on support contact (on the raft: on raft
+// contact) an island touching that support prints its fill before its sheath. Off when none of those settings is set, the
+// base and interface filaments are the same, or a top contact overlaps the layer in Z
+// (modulate_extrusion_by_overlapping_layers() rebuilds such a layer's paths with one width).
+namespace support_foot {
+
+struct Settings {
+    bool active       { false };
+    bool solid        { false };
+    bool infill_first { false };
+    bool wide_sheath  { false };
+};
+
+static bool flow_ratio_active(const PrintObjectConfig &config)
+{
+    const ConfigOptionFloatsNullable &ratio = config.support_contact_flow_ratio;
+    for (size_t i = 0; i < ratio.size(); ++ i)
+        if (! ratio.is_nil(i) && ratio.get_at(i) > 0.)
+            return true;
+    return false;
+}
+
+static Settings settings(const PrintObjectConfig &config, bool over_raft)
+{
+    Settings s;
+    const int interface_filament = config.support_interface_filament.value;
+    if (interface_filament == 0 || interface_filament == config.support_filament.value)
+        return s;
+    if (over_raft) {
+        s.solid        = config.raft_contact_initial_line_width.value;
+        s.infill_first = config.raft_contact_infill_first.value;
+        s.wide_sheath  = s.solid;
+        s.active       = s.solid || s.infill_first || flow_ratio_active(config);
+    } else {
+        s.solid        = config.support_contact_initial_line_width.value;
+        s.infill_first = config.support_contact_infill_first.value;
+        s.active       = s.solid || s.infill_first || flow_ratio_active(config) || config.support_contact_speed.value > 0.;
+    }
+    return s;
+}
+
+// Footprint of the support printed with the interface filament, per print_z: every support layer up to the raft contact
+// (the raft prints with the interface filament when one is set, GCode::process_layer()), and above it top contacts and top
+// interface layers with top interface layers enabled, bottom contacts and bottom interface layers with bottom interface
+// layers enabled. Built before the layers are extruded, which merges and clears some of these polygons.
+struct Footprints
+{
+    std::vector<std::pair<coordf_t, ExPolygons>> layers;
+
+    const ExPolygons* at(coordf_t print_z) const
+    {
+        auto it = std::lower_bound(layers.begin(), layers.end(), print_z - EPSILON,
+            [](const std::pair<coordf_t, ExPolygons> &l, coordf_t z) { return l.first < z; });
+        return it != layers.end() && it->first < print_z + EPSILON ? &it->second : nullptr;
+    }
+};
+
+static Footprints footprints(
+    const SlicingParameters         &slicing_params,
+    const SupportParameters         &support_params,
+    const SupportGeneratorLayersPtr &raft_layers,
+    const SupportGeneratorLayersPtr &bottom_contacts,
+    const SupportGeneratorLayersPtr &top_contacts,
+    const SupportGeneratorLayersPtr &intermediate_layers,
+    const SupportGeneratorLayersPtr &interface_layers,
+    const SupportGeneratorLayersPtr &base_interface_layers)
+{
+    const bool     top_interfaces    = support_params.num_top_interface_layers > 0;
+    const bool     bottom_interfaces = support_params.num_bottom_interface_layers > 0;
+    const coordf_t raft_top_z        = slicing_params.has_raft() ? slicing_params.raft_contact_top_z : -1.;
+    std::vector<std::pair<coordf_t, const Polygons*>> all;
+    auto add = [&all, raft_top_z](const SupportGeneratorLayersPtr &layers, bool above_raft) {
+        for (const SupportGeneratorLayer *layer : layers)
+            if (layer != nullptr && ! layer->polygons.empty() && (above_raft || layer->print_z < raft_top_z + EPSILON))
+                all.emplace_back(layer->print_z, &layer->polygons);
+    };
+    add(raft_layers, true);
+    add(intermediate_layers, false);
+    add(base_interface_layers, false);
+    add(top_contacts, top_interfaces);
+    add(bottom_contacts, bottom_interfaces);
+    for (const SupportGeneratorLayer *layer : interface_layers)
+        if (layer != nullptr && ! layer->polygons.empty() &&
+            (layer->print_z < raft_top_z + EPSILON || (layer->layer_type == SupporLayerType::BottomInterface ? bottom_interfaces : top_interfaces)))
+            all.emplace_back(layer->print_z, &layer->polygons);
+    std::stable_sort(all.begin(), all.end(), [](const auto &l, const auto &r) { return l.first < r.first; });
+    Footprints out;
+    for (size_t i = 0; i < all.size();) {
+        Polygons polygons;
+        size_t   j = i;
+        for (; j < all.size() && all[j].first < all[i].first + EPSILON; ++ j)
+            polygons_append(polygons, *all[j].second);
+        out.layers.emplace_back(all[i].first, union_ex(polygons));
+        i = j;
+    }
+    return out;
+}
+
+// A top contact overlaps the layer from bottom_z to print_z in Z (see LayerCacheItem::overlapping).
+static bool overlapped(const SupportGeneratorLayersPtr &top_contacts, coordf_t bottom_z, coordf_t print_z)
+{
+    for (const SupportGeneratorLayer *layer : top_contacts)
+        if (layer->print_z > bottom_z + EPSILON && layer->print_z < print_z - EPSILON)
+            return true;
+    return false;
+}
+
+static void mark(ExtrusionEntity *ee)
+{
+    if (auto *path = dynamic_cast<ExtrusionPath*>(ee))
+        path->support_contact = true;
+    else if (auto *multipath = dynamic_cast<ExtrusionMultiPath*>(ee))
+        for (ExtrusionPath &p : multipath->paths)
+            p.support_contact = true;
+    else if (auto *loop = dynamic_cast<ExtrusionLoop*>(ee))
+        for (ExtrusionPath &p : loop->paths)
+            p.support_contact = true;
+    else if (auto *collection = dynamic_cast<ExtrusionEntityCollection*>(ee))
+        for (ExtrusionEntity *child : collection->entities)
+            mark(child);
+}
+
+static bool marked(const ExtrusionEntity *ee)
+{
+    if (auto *path = dynamic_cast<const ExtrusionPath*>(ee))
+        return path->support_contact;
+    if (auto *multipath = dynamic_cast<const ExtrusionMultiPath*>(ee))
+        return std::any_of(multipath->paths.begin(), multipath->paths.end(), [](const ExtrusionPath &p) { return p.support_contact; });
+    if (auto *loop = dynamic_cast<const ExtrusionLoop*>(ee))
+        return std::any_of(loop->paths.begin(), loop->paths.end(), [](const ExtrusionPath &p) { return p.support_contact; });
+    if (auto *collection = dynamic_cast<const ExtrusionEntityCollection*>(ee))
+        return std::any_of(collection->entities.begin(), collection->entities.end(), [](const ExtrusionEntity *e) { return marked(e); });
+    return false;
+}
+
+// Appends the sheath polyline pl to dst as one entity: a path, or a multipath split in print order where pl enters and
+// leaves area, the pieces over area marked support_contact.
+static void append_sheath(ExtrusionEntitiesPtr &dst, Polyline &&pl, const ExPolygons &area, const Flow &flow)
+{
+    auto make_path = [&flow](Polyline &&polyline, bool contact) {
+        ExtrusionPath path(ExtrusionRole::erSupportMaterial, flow.mm3_per_mm(), flow.width(), flow.height());
+        path.polyline        = Polyline3(polyline);
+        path.support_contact = contact;
+        return path;
+    };
+    if (pl.size() < 2)
+        return;
+    Polylines inside  = intersection_pl(Polylines{ pl }, area);
+    Polylines outside = inside.empty() ? Polylines() : diff_pl(Polylines{ pl }, area);
+    if (inside.empty() || outside.empty()) {
+        dst.push_back(new ExtrusionPath(make_path(std::move(pl), ! inside.empty())));
+        return;
+    }
+    // Arc length along pl to the point of pl nearest to p.
+    std::vector<double> start(pl.size(), 0.);
+    for (size_t i = 1; i < pl.size(); ++ i)
+        start[i] = start[i - 1] + (pl.points[i] - pl.points[i - 1]).cast<double>().norm();
+    auto position = [&pl, &start](const Point &p) {
+        double best_d2 = std::numeric_limits<double>::max(), best = 0.;
+        const Vec2d pd = p.cast<double>();
+        for (size_t i = 1; i < pl.size(); ++ i) {
+            const Vec2d  a  = pl.points[i - 1].cast<double>();
+            const Vec2d  v  = pl.points[i].cast<double>() - a;
+            const double l2 = v.squaredNorm();
+            const double t  = l2 > 0. ? std::clamp((pd - a).dot(v) / l2, 0., 1.) : 0.;
+            const double d2 = (a + t * v - pd).squaredNorm();
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best    = start[i - 1] + t * std::sqrt(l2);
+            }
+        }
+        return best;
+    };
+    struct Piece { double position; Polyline polyline; bool contact; };
+    std::vector<Piece> pieces;
+    auto add = [&pieces, &position](Polylines &&polylines, bool contact) {
+        for (Polyline &piece : polylines) {
+            if (piece.size() < 2 || piece.length() < SCALED_EPSILON)
+                continue;
+            double a = position(piece.first_point()), b = position(piece.last_point());
+            if (b < a) {
+                piece.reverse();
+                std::swap(a, b);
+            }
+            pieces.push_back({ a, std::move(piece), contact });
+        }
+    };
+    add(std::move(inside), true);
+    add(std::move(outside), false);
+    if (pieces.empty())
+        return;
+    std::sort(pieces.begin(), pieces.end(), [](const Piece &l, const Piece &r) { return l.position < r.position; });
+    auto *multipath = new ExtrusionMultiPath();
+    for (Piece &piece : pieces)
+        multipath->paths.push_back(make_path(std::move(piece.polyline), piece.contact));
+    dst.push_back(multipath);
+}
+
+// Extrudes a base layer standing partly or wholly on area as fill_expolygons_with_sheath_generate_paths() does, with the foot
+// settings over area. solid_filler / solid_flow: the solid zigzag (foot.solid).
+static void generate(ExtrusionEntitiesPtr &dst, const Polygons &polygons, const ExPolygons &area, const Settings &foot,
+    Fill *filler, float density, const Flow &flow, Fill *solid_filler, const Flow &solid_flow, bool with_sheath)
+{
+    FillParams base_params;
+    base_params.density     = density;
+    base_params.dont_adjust = true;
+    // Fill of region: over area with the foot settings (marked), elsewhere as the base. solid_region: the region the solid
+    // zigzag fills (inset from the sheath by half its spacing; the base fill is inset by 0.4 spacing).
+    auto fill = [&](ExtrusionEntitiesPtr &out, const ExPolygons &region, const ExPolygons &solid_region) {
+        if (ExPolygons rest = diff_ex(region, area); ! rest.empty())
+            fill_expolygons_generate_paths(out, std::move(rest), filler, base_params, density, ExtrusionRole::erSupportMaterial, flow);
+        const size_t first = out.size();
+        if (foot.solid) {
+            FillParams solid_params;
+            solid_params.density     = 1.f;
+            solid_params.dont_adjust = false;
+            for (ExPolygon &expoly : intersection_ex(solid_region, area)) {
+                // The filler widens its spacing to fit each region evenly and keeps it: start every region from the flow's.
+                solid_filler->spacing = solid_flow.spacing();
+                fill_expolygon_generate_paths(out, std::move(expoly), solid_filler, solid_params, 1.f, ExtrusionRole::erSupportMaterial, solid_flow);
+            }
+        } else
+            fill_expolygons_generate_paths(out, intersection_ex(region, area), filler, base_params, density, ExtrusionRole::erSupportMaterial, flow);
+        for (size_t i = first; i < out.size(); ++ i)
+            mark(out[i]);
+    };
+    if (! with_sheath) {
+        ExPolygons islands = closing_ex(polygons, float(SCALED_EPSILON));
+        fill(dst, islands, islands);
+        return;
+    }
+    const Flow   sheath_flow = foot.wide_sheath ? solid_flow : flow;
+    const double spacing     = sheath_flow.scaled_spacing();
+    // Clip the sheath path to avoid the extruder to get exactly on the first point of the loop.
+    const double clip_length = spacing * 0.15;
+    for (ExPolygon &expoly : closing_ex(polygons, float(SCALED_EPSILON), float(SCALED_EPSILON + 0.5 * sheath_flow.scaled_width()))) {
+        ExtrusionEntitiesPtr sheath, fills;
+        for (Polyline &pl : draw_perimeters(expoly, clip_length))
+            append_sheath(sheath, std::move(pl), area, sheath_flow);
+        fill(fills, offset_ex(expoly, float(-0.4 * spacing)), offset_ex(expoly, float(-0.5 * spacing)));
+        const bool touches = std::any_of(sheath.begin(), sheath.end(), marked) || std::any_of(fills.begin(), fills.end(), marked);
+        if (touches && foot.infill_first) {
+            // Don't reorder: fill, then sheath.
+            auto *eec = new ExtrusionEntityCollection();
+            eec->no_sort = true;
+            append(eec->entities, std::move(fills));
+            append(eec->entities, std::move(sheath));
+            if (eec->entities.empty())
+                delete eec;
+            else
+                dst.push_back(eec);
+        } else {
+            append(dst, std::move(sheath));
+            append(dst, std::move(fills));
+        }
+    }
+}
+
+} // namespace support_foot
+
 void generate_support_toolpaths(
     SupportLayerPtrs                    &support_layers,
     const PrintObjectConfig             &config,
@@ -1685,9 +1951,17 @@ void generate_support_toolpaths(
     };
     std::vector<LayerCache>             layer_caches(support_layers.size());
 
+    // Patched (support foot on interface): settings for a base layer standing on the raft / on other interface-filament
+    // support, and the interface-filament footprints, built before the layers below merge and clear their polygons.
+    const support_foot::Settings foot_over_raft = support_foot::settings(config, true);
+    const support_foot::Settings foot_mid_print = support_foot::settings(config, false);
+    const support_foot::Footprints foot_footprints = (foot_over_raft.active || foot_mid_print.active) ?
+        support_foot::footprints(slicing_params, support_params, raft_layers, bottom_contacts, top_contacts, intermediate_layers, interface_layers, base_interface_layers) :
+        support_foot::Footprints();
+
     tbb::parallel_for(tbb::blocked_range<size_t>(n_raft_layers, support_layers.size()),
         [&config, &slicing_params, &support_params, &support_layers, &bottom_contacts, &top_contacts, &intermediate_layers, &interface_layers, &base_interface_layers, &layer_caches, &loop_interface_processor,
-            &bbox_object, &angles, n_raft_layers, link_max_length_factor]
+            &bbox_object, &angles, n_raft_layers, link_max_length_factor, &foot_over_raft, &foot_mid_print, &foot_footprints]
             (const tbb::blocked_range<size_t>& range) {
         // Indices of the 1st layer in their respective container at the support layer height.
         size_t idx_layer_bottom_contact   = size_t(-1);
@@ -1714,6 +1988,9 @@ void generate_support_toolpaths(
         auto filler_base_interface  = std::unique_ptr<Fill>(base_interface_layers.empty() ? nullptr :
             Fill::new_from_type(base_interface_density > 0.95 || support_params.with_sheath ? ipRectilinear : ipSupportBase));
         auto filler_support         = std::unique_ptr<Fill>(Fill::new_from_type(support_params.base_fill_pattern));
+        // Patched (support foot on interface): solid zigzag of a base layer standing on interface-filament support.
+        auto filler_foot            = std::unique_ptr<Fill>(Fill::new_from_type(ipRectilinear));
+        filler_foot->set_bounding_box(bbox_object);
         filler_interface->set_bounding_box(bbox_object);
         if (filler_first_layer_ptr)
             filler_first_layer_ptr->set_bounding_box(bbox_object);
@@ -1956,6 +2233,27 @@ void generate_support_toolpaths(
                            (config.support_base_pattern == smpNone || config.support_base_pattern == smpDefault)) {
                     tree_supports_generate_paths(base_layer.extrusions, base_layer.polygons_to_extrude(), flow, support_params);
                     done = true;
+                }
+                // Patched (support foot on interface): the base layer stands on support printed with the interface filament.
+                // Not on the plate, not up to the raft contact (those layers print with the interface filament), not with a
+                // hollow base (density 0, drawn by tree_supports_generate_paths()).
+                if (! done && density > 0.f && base_layer.layer->bottom_z > EPSILON && base_layer.layer->layer_type == SupporLayerType::Base &&
+                    ! (slicing_params.has_raft() && base_layer.layer->print_z < slicing_params.raft_contact_top_z + EPSILON) &&
+                    support_params.support_style != SupportMaterialStyle::smsTreeOrganic) {
+                    const coordf_t bottom_z  = base_layer.layer->bottom_z;
+                    const bool     over_raft = slicing_params.has_raft() && std::abs(bottom_z - slicing_params.raft_contact_top_z) < EPSILON;
+                    const support_foot::Settings &foot = over_raft ? foot_over_raft : foot_mid_print;
+                    const ExPolygons *below = foot.active ? foot_footprints.at(bottom_z) : nullptr;
+                    if (below != nullptr && ! below->empty() && ! support_foot::overlapped(top_contacts, bottom_z, base_layer.layer->print_z) &&
+                        ! intersection_ex(base_layer.polygons_to_extrude(), *below).empty()) {
+                        const Flow solid_flow = support_params.first_layer_flow.with_height(float(base_layer.layer->height));
+                        filler_foot->angle           = filler->angle;
+                        filler_foot->spacing         = solid_flow.spacing();
+                        filler_foot->link_max_length = coord_t(scale_(3. * filler_foot->spacing));
+                        support_foot::generate(base_layer.extrusions, base_layer.polygons_to_extrude(), *below, foot,
+                            filler, density, flow, filler_foot.get(), solid_flow, sheath);
+                        done = true;
+                    }
                 }
                 if (! done)
                     fill_expolygons_with_sheath_generate_paths(

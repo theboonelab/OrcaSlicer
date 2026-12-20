@@ -6734,6 +6734,16 @@ static bool raft_contact_layer(const Layer &layer)
     return raft_layers > 0 && layer.id() == raft_layers;
 }
 
+// Patched (support foot on interface): a support layer standing on the raft (its base lines over the raft are marked
+// support_contact in SupportCommon.cpp, namespace support_foot); they take the speeds of the object's first layer on the raft.
+static bool support_layer_over_raft(const Layer *layer)
+{
+    if (dynamic_cast<const SupportLayer*>(layer) == nullptr || layer->object() == nullptr)
+        return false;
+    const SlicingParameters &slicing = layer->object()->slicing_parameters();
+    return slicing.has_raft() && std::abs(layer->bottom_z() - slicing.raft_contact_top_z) < EPSILON;
+}
+
 // Area of the object layer resting on the interface lines (on a raft layer: any line) of the support layer directly below,
 // minus the part over the object layer below.
 static ExPolygons layer_area(const Layer &layer)
@@ -10659,7 +10669,8 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     const bool plate_flow = path_on_first_layer && path.role() != erBrim && path.role() != erSkirt && path.role() != erIroning;
     // Patched (flow ratio split): off the first layer, the nozzle's Raft/interface contact flow ratio (0 = off) takes their
     // place on an object's first layer on a raft (walls, gap fill, any fill but ironing) and on a piece of an object line
-    // resting directly on the support interface (marked at export, see support_contact::split_path()).
+    // resting directly on the support interface (marked at export, see support_contact::split_path()), and on a base
+    // support line standing on interface-filament support (marked in SupportCommon.cpp, namespace support_foot).
     const double contact_ratio = NOZZLE_CONFIG(support_contact_flow_ratio);
     const bool   contact_flow  = ! plate_flow && contact_ratio > 0. &&
         ((this->object_layer_over_raft() &&
@@ -10791,7 +10802,9 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
             m_belt_in_band = in_band;
         }
     };
-    if (path_on_first_layer || object_layer_over_raft()) {
+    // Patched (support foot on interface): marked support lines on the support layer standing on the raft.
+    const bool support_foot_over_raft = path.support_contact && is_support(path.role()) && support_contact::support_layer_over_raft(m_layer);
+    if (path_on_first_layer || object_layer_over_raft() || support_foot_over_raft) {
         //BBS: for solid infill of first layer, speed can be higher as long as
         //wall lines have be attached
         if (path.role() != erBottomSurface) {
@@ -10842,7 +10855,8 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     //}
     // Patched (support_contact_speed): a piece of an object line resting directly on the support interface prints at this
     // speed in place of its role, first layer, small perimeter and overhang speeds; only the volumetric cap below applies.
-    const bool support_contact_speed = path.support_contact && m_config.support_contact_speed.value > 0.;
+    // So does a base support line marked support_contact (support foot on interface), except over the raft.
+    const bool support_contact_speed = path.support_contact && ! support_foot_over_raft && m_config.support_contact_speed.value > 0.;
     if (support_contact_speed)
         speed = m_config.support_contact_speed.value;
     if (FILAMENT_CONFIG(filament_max_volumetric_speed) > 0) {
