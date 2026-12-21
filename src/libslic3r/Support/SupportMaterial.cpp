@@ -882,8 +882,12 @@ static void drop_support_without_support_below(
             [](const Layer *object_layer, const coordf_t z) { return object_layer->print_z < z; });
         for (; it != object_layers.end() && (*it)->print_z <= layer->bottom_z + EPSILON; ++ it)
             polygons_append(below, ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons((*it)->lslices), bbox));
+        // Without slivers narrower than 0.1 mm: the trims leave zero-area slivers along cut edges (Body97, z 18.4: one of
+        // 6e-6 mm2 at the outer edge of a base strip cut away by the base XY gap), which, grown by tol, held up a 0.4 mm
+        // base line hanging 0.3-0.6 mm past the edge of the part's top on the layer above (z 18.6).
+        below = opening(below, float(scale_(0.05)));
         const Polygons held = ClipperUtils::clip_clipper_polygons_with_subject_bbox(support_held_area(object, held_below, layer->print_z), bbox);
-        Polygons remove = below.empty() ? layer->polygons : diff(layer->polygons, expand(union_(below), tol));
+        Polygons remove = below.empty() ? layer->polygons : diff(layer->polygons, expand(below, tol));
         if (! remove.empty() && ! held.empty())
             remove = diff(remove, held);
         if (remove.empty())
