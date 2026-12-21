@@ -599,19 +599,43 @@ static std::vector<Polygons> support_blocked_zones(const PrintObject &object, co
     return zones;
 }
 
+// Held area of a support layer with its top at print_z: held_below (see generate()) of the lowest object layer starting
+// at or above print_z, the overhangs of the object above that support holds up at this height. Empty if none.
+// Read only, safe to call in parallel.
+static const Polygons& support_held_area(const PrintObject &object, const std::vector<Polygons> &held_below, const coordf_t print_z)
+{
+    static const Polygons empty;
+    const auto layers = object.layers();
+    auto it = std::lower_bound(layers.begin(), layers.end(), print_z - EPSILON,
+        [](const Layer *layer, const coordf_t z) { return layer->bottom_z() < z; });
+    const size_t idx = size_t(it - layers.begin());
+    return idx < held_below.size() ? held_below[idx] : empty;
+}
+
+// Minimum area of a piece inside the held area for the piece to count as holding up an overhang.
+static const double support_held_min_area = 0.05;
+
 // `polygons` without `zone`, and without what the cut leaves narrower than `min_width` beside the zone: the whole
 // piece (support: it would print as a stray single line), or only its part within `min_width` of the zone (overhangs:
 // the strip of a sloped wall is thin all along and only passes the zone).
-static Polygons diff_blocked_zone(const Polygons &polygons, const Polygons &zone, const float min_width, const bool whole_pieces)
+// Whole pieces: a piece reaching `held` (support_held_area()) by support_held_min_area or more is kept, as in the
+// minimum-width trim (trim_support_layers_by_object()): it holds up an overhang of the part. Case (2026-12-21, Body97,
+// painted holes in the wall beside the 0.55 mm base strip at Y 53.76 under a sloped wall at z 63.6): the strip, kept
+// by the minimum-width trim, was dropped as a whole on layers 35-37 (z 7.0-7.4), beside the zones of the holes, and
+// layer 39 (z 7.8) printed on air.
+static Polygons diff_blocked_zone(const Polygons &polygons, const Polygons &zone, const float min_width, const bool whole_pieces,
+    const Polygons *held = nullptr)
 {
     Polygons out = diff(polygons, zone);
     if (min_width > 0.f && ! out.empty())
         if (Polygons thin = diff(out, opening(out, 0.5f * min_width)); ! thin.empty()) {
             const Polygons near_zone = offset(zone, min_width + float(SCALED_EPSILON));
             if (whole_pieces) {
-                ExPolygons drop;
+                const double min_held = support_held_min_area * sqr(scale_(1.));
+                ExPolygons   drop;
                 for (ExPolygon &piece : union_ex(thin))
-                    if (! intersection(near_zone, piece).empty())
+                    if (! intersection(near_zone, piece).empty() &&
+                        (held == nullptr || held->empty() || area(intersection(*held, piece)) < min_held))
                         drop.emplace_back(std::move(piece));
                 if (! drop.empty())
                     out = diff(out, drop);
@@ -642,10 +666,11 @@ static coordf_t support_blocked_zone_clearance(const SupportParameters &support_
 
 // Cut the zones of support_blocked_zones() out of support layers: each support layer loses the zones of the object
 // layers it shares height with. Raft layers are left as they are. Per list, pieces narrower than `min_width` that the
-// cut leaves next to a zone are dropped as well (they would print as stray single lines).
+// cut leaves next to a zone are dropped as well (they would print as stray single lines), except pieces holding up an
+// overhang of the part (held_below, see diff_blocked_zone()).
 static void trim_support_layers_by_blocked_zones(
     const PrintObject &object, const std::vector<Polygons> &zones, const coordf_t raft_contact_top_z,
-    std::initializer_list<std::pair<SupportGeneratorLayersPtr*, coordf_t>> lists)
+    const std::vector<Polygons> &held_below, std::initializer_list<std::pair<SupportGeneratorLayersPtr*, coordf_t>> lists)
 {
     const auto layers = object.layers();
     assert(zones.size() == layers.size());
@@ -653,7 +678,7 @@ static void trim_support_layers_by_blocked_zones(
         SupportGeneratorLayersPtr &support_layers   = *list.first;
         const float                min_width_scaled = float(scale_(list.second));
         tbb::parallel_for(tbb::blocked_range<size_t>(0, support_layers.size()),
-            [&object, &zones, &layers, &support_layers, raft_contact_top_z, min_width_scaled](const tbb::blocked_range<size_t> &range) {
+            [&object, &zones, &layers, &support_layers, raft_contact_top_z, min_width_scaled, &held_below](const tbb::blocked_range<size_t> &range) {
                 for (size_t idx = range.begin(); idx < range.end(); ++ idx) {
                     SupportGeneratorLayer *support_layer = support_layers[idx];
                     if (support_layer == nullptr || support_layer->polygons.empty() || support_layer->print_z < raft_contact_top_z + EPSILON)
@@ -668,7 +693,9 @@ static void trim_support_layers_by_blocked_zones(
                             polygons_append(zone, ClipperUtils::clip_clipper_polygons_with_subject_bbox(layer_zone, bbox));
                     if (zone.empty())
                         continue;
-                    support_layer->polygons = diff_blocked_zone(support_layer->polygons, zone, min_width_scaled, true);
+                    const Polygons held = ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+                        support_held_area(object, held_below, support_layer->print_z), bbox);
+                    support_layer->polygons = diff_blocked_zone(support_layer->polygons, zone, min_width_scaled, true, &held);
                     for (std::unique_ptr<Polygons> *extra : { &support_layer->contact_polygons, &support_layer->overhang_polygons, &support_layer->enforcer_polygons })
                         if (*extra != nullptr && ! (*extra)->empty())
                             **extra = diff(**extra, zone);
@@ -802,6 +829,82 @@ static void drop_support_islands_without_support_above(
         }
         if (dropped)
             layer->polygons = std::move(kept);
+    }
+}
+
+// Mirror of drop_support_islands_without_support_above(): support with nothing below it, neither support nor the part it
+// would rest on across the bottom Z distance, is printed on air. The min-width trim (trim_support_layers_by_object())
+// decides each support layer alone: the Normal support expansion margin of a column, hanging past a ledge, runs down
+// beside the part's wall as a thin strip, is dropped where it runs next to the wall and kept where the wall steps back.
+// Case (2026-12-20, Body97, 3-layer raft, expansion 1 mm, base XY gap 0.5, support_base_min_width 1.0): layer 50
+// (z 10.0) printed a 0.55 mm base strip at the top of a ledge, the strip dropped on layers 34-49 beside the wall below;
+// the same with the top rings of thin tubes down round bores (z 18.6 / 62.8) and interface lips past the ends of slot
+// walls. Contacts, interface, base interface and base layers are checked together, bottom up, so a removal carries up
+// to the layers standing on it; bottom contacts rest on the part and count as support below. Layers on the raft top or
+// on the plate, and raft layers, are left as they are (the raft is generated from them later). Support that holds up
+// an overhang of the part (held_below, without the expansion margin) is never removed: interface bridging wall to wall
+// in a narrow slot under a ceiling stays.
+static void drop_support_without_support_below(
+    const PrintObject &object, const SupportParameters &support_params, const SlicingParameters &slicing_params,
+    const std::vector<Polygons> &held_below, std::initializer_list<SupportGeneratorLayersPtr*> droppable,
+    const SupportGeneratorLayersPtr &bottom_contacts)
+{
+    const float    tol      = float(scale_(std::max(support_params.support_material_flow.width(), support_params.support_material_interface_flow.width())));
+    const double   min_held = support_held_min_area * sqr(scale_(1.));
+    const coordf_t floor_z  = slicing_params.has_raft() ? slicing_params.raft_contact_top_z : 0.;
+    // Every layer that may be below, and the layers checked.
+    SupportGeneratorLayersPtr all, bottom_up;
+    for (SupportGeneratorLayersPtr *layers : droppable)
+        for (SupportGeneratorLayer *layer : *layers)
+            if (layer != nullptr && ! layer->polygons.empty()) {
+                all.emplace_back(layer);
+                if (layer->bottom_z > floor_z + EPSILON)
+                    bottom_up.emplace_back(layer);
+            }
+    for (SupportGeneratorLayer *layer : bottom_contacts)
+        if (layer != nullptr && ! layer->polygons.empty())
+            all.emplace_back(layer);
+    std::stable_sort(bottom_up.begin(), bottom_up.end(), [](const SupportGeneratorLayer *l, const SupportGeneratorLayer *r) { return l->print_z < r->print_z; });
+    const auto object_layers = object.layers();
+    for (SupportGeneratorLayer *layer : bottom_up) {
+        if (layer->polygons.empty())
+            continue;
+        BoundingBox bbox = get_extents(layer->polygons);
+        bbox.offset(scale_(2.));
+        // Support layers spanning the plane just under this one (layers below it were processed already), and the part
+        // it rests on across the bottom Z distance.
+        Polygons below;
+        for (const SupportGeneratorLayer *other : all)
+            if (other != layer && ! other->polygons.empty() &&
+                other->bottom_z < layer->bottom_z - EPSILON && other->print_z > layer->bottom_z - EPSILON)
+                polygons_append(below, ClipperUtils::clip_clipper_polygons_with_subject_bbox(other->polygons, bbox));
+        auto it = std::lower_bound(object_layers.begin(), object_layers.end(), layer->bottom_z - slicing_params.gap_object_support - EPSILON,
+            [](const Layer *object_layer, const coordf_t z) { return object_layer->print_z < z; });
+        for (; it != object_layers.end() && (*it)->print_z <= layer->bottom_z + EPSILON; ++ it)
+            polygons_append(below, ClipperUtils::clip_clipper_polygons_with_subject_bbox(to_polygons((*it)->lslices), bbox));
+        const Polygons held = ClipperUtils::clip_clipper_polygons_with_subject_bbox(support_held_area(object, held_below, layer->print_z), bbox);
+        Polygons remove = below.empty() ? layer->polygons : diff(layer->polygons, expand(union_(below), tol));
+        if (! remove.empty() && ! held.empty())
+            remove = diff(remove, held);
+        if (remove.empty())
+            continue;
+        Polygons polygons = diff(layer->polygons, remove);
+        // And the slivers the cut leaves along its edge, unless they hold up an overhang.
+        if (Polygons thin = diff(polygons, opening(polygons, 0.5f * tol)); ! thin.empty()) {
+            const Polygons near_removed = expand(remove, tol);
+            ExPolygons     drop;
+            for (ExPolygon &piece : union_ex(thin))
+                if (! intersection(near_removed, piece).empty() && (held.empty() || area(intersection(held, piece)) < min_held))
+                    drop.emplace_back(std::move(piece));
+            if (! drop.empty()) {
+                polygons = diff(polygons, drop);
+                polygons_append(remove, to_polygons(drop));
+            }
+        }
+        layer->polygons = std::move(polygons);
+        for (std::unique_ptr<Polygons> *extra : { &layer->contact_polygons, &layer->overhang_polygons, &layer->enforcer_polygons })
+            if (*extra != nullptr && ! (*extra)->empty())
+                **extra = diff(**extra, remove);
     }
 }
 
@@ -1585,10 +1688,23 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     // should the support material expose to the object in order to guarantee
     // that it will be effective, regardless of how it's built below.
     // If raft is to be generated, the 1st top_contact layer will contain the 1st object layer silhouette without holes.
-    SupportGeneratorLayersPtr top_contacts = this->top_contact_layers(object, buildplate_covered, layer_storage);
+    std::vector<Polygons> overhangs_to_hold;
+    SupportGeneratorLayersPtr top_contacts = this->top_contact_layers(object, buildplate_covered, layer_storage, overhangs_to_hold);
     if (top_contacts.empty())
         // Nothing is supported, no supports are generated.
         return;
+
+    // Orca patch: per object layer, the area below it that support holds up: the overhangs of this layer and the layers
+    // above it projected straight down, each stopped by any part slice between (support_held_area()).
+    std::vector<Polygons> held_below(overhangs_to_hold.size());
+    for (size_t i = held_below.size(); i -- > 0;) {
+        Polygons held;
+        if (i + 1 < held_below.size() && ! held_below[i + 1].empty())
+            held = diff(held_below[i + 1], object.layers()[i]->lslices);
+        polygons_append(held, overhangs_to_hold[i]);
+        if (! held.empty())
+            held_below[i] = union_(held);
+    }
 
     if (object.print()->canceled())
         return;
@@ -1683,11 +1799,12 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
             const coordf_t edge_extra = std::max(0., 0.5 * (m_support_params.support_material_flow.width() -
                 std::min(m_support_params.support_material_flow.spacing(), m_support_params.support_material_interface_flow.spacing())));
             this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support,
-                m_support_params.gap_xy + edge_extra, m_support_params.base_min_width, SharpTailGap::AtLeast);
+                m_support_params.gap_xy + edge_extra, m_support_params.base_min_width, SharpTailGap::AtLeast, &held_below);
             // The base interface is a dense rectilinear fill with no sheath: its line ends reach the region outline
             // (FillRectilinear's infill overlap, measured up to 0.17 mm past the half-spacing inset), so trim by half a full width.
             this->trim_support_layers_by_object(object, base_interface_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support,
-                m_support_params.gap_xy + 0.5 * m_support_params.support_material_flow.width(), m_support_params.base_min_width, SharpTailGap::AtLeast);
+                m_support_params.gap_xy + 0.5 * m_support_params.support_material_flow.width(), m_support_params.base_min_width, SharpTailGap::AtLeast,
+                &held_below);
         }
         // Interface layers between a contact (interface gap) and the base (base gap) step evenly from one gap to the other.
         BOOST_LOG_TRIVIAL(info) << "Support generator - Tapering the interface XY gap";
@@ -1701,7 +1818,7 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     if (! blocked.empty()) {
         BOOST_LOG_TRIVIAL(info) << "Support generator - Clearing support from painted support blockers";
         const coordf_t interface_width = m_support_params.support_material_interface_flow.width();
-        trim_support_layers_by_blocked_zones(object, blocked, m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0.,
+        trim_support_layers_by_blocked_zones(object, blocked, m_slicing_params.has_raft() ? m_slicing_params.raft_contact_top_z : 0., held_below,
             { { &top_contacts, interface_width }, { &bottom_contacts, interface_width }, { &interface_layers, interface_width },
               { &base_interface_layers, m_support_params.base_min_width }, { &intermediate_layers, m_support_params.base_min_width } });
         append_support_blocked_zones(blockers, blocked);
@@ -1714,6 +1831,9 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
             { &interface_layers, &base_interface_layers, &intermediate_layers }, { &top_contacts }, blockers);
         drop_bottom_contacts_without_support_above(object, m_support_params, bottom_contacts,
             { &intermediate_layers, &base_interface_layers, &interface_layers, &top_contacts }, blockers);
+        BOOST_LOG_TRIVIAL(info) << "Support generator - Dropping support with nothing below";
+        drop_support_without_support_below(object, m_support_params, m_slicing_params, held_below,
+            { &top_contacts, &interface_layers, &base_interface_layers, &intermediate_layers }, bottom_contacts);
     }
 
     // Before the raft, which is then laid out from the widened column bases.
@@ -3420,13 +3540,16 @@ static OverhangCluster* add_overhang(std::vector<OverhangCluster>& clusters, ExP
 // For a soluble interface material synchronize the layer heights with the object, otherwise leave the layer height undefined.
 // If supports over bed surface only are requested, don't generate contact layers over an object.
 SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
-    const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage) const
+    const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage,
+    std::vector<Polygons> &overhangs_to_hold) const
 {
 #ifdef SLIC3R_DEBUG
     static int iRun = 0;
     ++ iRun; 
     #define SLIC3R_IRUN , iRun
 #endif /* SLIC3R_DEBUG */
+
+    overhangs_to_hold.assign(object.layer_count(), Polygons());
 
     // BBS: tree support is selected so normal supports need not be generated.
     // Note we still need to go through the following steps if support is disabled but raft is enabled.
@@ -3648,6 +3771,12 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
         }
     }
 
+    // Orca patch: the overhangs support holds up, as detected (no expansion), see drop_support_without_support_below().
+    for (size_t layer_id = layer_id_start; layer_id < num_layers; ++ layer_id)
+        for (const ExPolygon &overhang : overhangs_per_layers[layer_id])
+            if (! overhang.contour.points.empty())
+                polygons_append(overhangs_to_hold[layer_id], to_polygons(overhang));
+
     // Orca patch: Normal support expansion, moved here from detect_overhangs(). Added there, every overhang was at
     // least two expansions wide by the time "Remove small overhangs" measured it above, so with an expansion that
     // filter removed nothing: each sliver of an overhang (sharp vertical edges, thin wall tips, XY compensation steps)
@@ -3686,6 +3815,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
                 , iRun
 #endif // SLIC3R_DEBUG
             );
+        // Orca patch: painted enforcers are held up as well.
+        polygons_append(overhangs_to_hold[layer_id], enforcer_polygons);
 
         // Now apply the contact areas to the layer where they need to be made.
         if (!contact_polygons.empty() || !overhang_polygons.empty()) {
@@ -4604,7 +4735,8 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
     const coordf_t       gap_extra_below,
     const coordf_t       gap_xy,
     const coordf_t       min_width_near_object,
-    const SharpTailGap   sharp_tail_gap) const
+    const SharpTailGap   sharp_tail_gap,
+    const std::vector<Polygons> *held_below) const
 {
     const float gap_xy_scaled = float(scale_(gap_xy));
     const float min_width_scaled = float(scale_(min_width_near_object));
@@ -4615,16 +4747,17 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
     nonempty_layers.reserve(support_layers.size());
     for (size_t idx_layer = 0; idx_layer < support_layers.size(); ++ idx_layer) {
         SupportGeneratorLayer *support_layer = support_layers[idx_layer];
-        if (! support_layer->polygons.empty() && support_layer->print_z >= m_slicing_params.raft_contact_top_z + EPSILON)
+        if (! support_layer->polygons.empty() && support_layer->print_z >= m_slicing_params.raft_contact_top_z + EPSILON) {
             // Non-empty support layer and not a raft layer.
             nonempty_layers.push_back(support_layer);
+        }
     }
 
     // For all intermediate support layers:
     BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::trim_support_layers_by_object() in parallel - start";
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, nonempty_layers.size()),
-        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled, min_width_scaled, sharp_tail_gap](const tbb::blocked_range<size_t>& range) {
+        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled, min_width_scaled, sharp_tail_gap, held_below](const tbb::blocked_range<size_t>& range) {
             size_t idx_object_layer_overlapping = size_t(-1);
             for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
                 SupportGeneratorLayer &support_layer = *nonempty_layers[idx_layer];
@@ -4643,13 +4776,26 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
                     // Pieces narrower than min_width (thin slivers and necks the trim left between the object and the
                     // support outline) would print as thin, fragile towers. Drop the ones next to the object;
                     // thin support elsewhere is left as it was.
+                    // Orca patch: except a piece holding up an overhang of the part (held_below, not the Normal support
+                    // expansion margin): a thin column under an overhang, dropped where it runs beside a wall and kept
+                    // where the wall steps back, would stand on nothing (drop_support_without_support_below()).
                     Polygons thin = diff(support_layer.polygons, opening(support_layer.polygons, 0.5f * min_width_scaled));
                     if (! thin.empty()) {
                         const Polygons near_object = offset(polygons_trimming, min_width_scaled + float(SCALED_EPSILON));
+                        Polygons       held;
+                        if (held_below != nullptr) {
+                            BoundingBox bbox = get_extents(thin);
+                            bbox.offset(scale_(1.));
+                            held = ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+                                support_held_area(object, *held_below, support_layer.print_z), bbox);
+                        }
+                        const double   min_held = support_held_min_area * sqr(scale_(1.));
                         ExPolygons     drop;
-                        for (ExPolygon &piece : union_ex(thin))
-                            if (! intersection(near_object, piece).empty())
+                        for (ExPolygon &piece : union_ex(thin)) {
+                            if (! intersection(near_object, piece).empty() &&
+                                (held.empty() || area(intersection(held, piece)) < min_held))
                                 drop.emplace_back(std::move(piece));
+                        }
                         if (! drop.empty())
                             support_layer.polygons = diff(support_layer.polygons, drop);
                     }

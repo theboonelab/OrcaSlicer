@@ -44,7 +44,10 @@ private:
 	// Generate top contact layers supporting overhangs.
 	// For a soluble interface material synchronize the layer heights with the object, otherwise leave the layer height undefined.
 	// If supports over bed surface only are requested, don't generate contact layers over an object.
-	SupportGeneratorLayersPtr top_contact_layers(const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage) const;
+	// overhangs_to_hold: per object layer, the overhangs support holds up (without Normal support expansion), and the
+	// enforcers.
+	SupportGeneratorLayersPtr top_contact_layers(const PrintObject &object, const std::vector<Polygons> &buildplate_covered, SupportGeneratorLayerStorage &layer_storage,
+	    std::vector<Polygons> &overhangs_to_hold) const;
 
 	// Generate bottom contact layers supporting the top contact layers.
 	// For a soluble interface material synchronize the layer heights with the object, 
@@ -97,7 +100,10 @@ private:
 	    const coordf_t       gap_xy,
 	    // > 0: after trimming, drop pieces narrower than this that lie within this distance of the trimmed band.
 	    const coordf_t       min_width_near_object = 0.,
-	    const SharpTailGap   sharp_tail_gap = SharpTailGap::Stock) const;
+	    const SharpTailGap   sharp_tail_gap = SharpTailGap::Stock,
+	    // Per object layer, the area below it that holds up the object's overhangs (see generate()): thin pieces inside
+	    // it are not dropped by min_width_near_object. nullptr: none.
+	    const std::vector<Polygons> *held_below = nullptr) const;
 
 	// Object outline (object layers overlapping the support layer in Z, plus the extra Z gaps) offset by gap_xy_scaled.
 	// idx_object_layer_overlapping: search start, size_t(-1) = binary search; left at the first overlapping object layer.
